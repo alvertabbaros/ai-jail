@@ -1,11 +1,12 @@
 //! Persistent terminal status bar overlay.
 //!
-//! Layout: ` /path | command            ai-jail ⚿ 0.4.5 `
+//! Layout: ` CODEX  nome da sessão `
+//!         ` HOST   rock  /path | command     ai-jail ⚿ 1.20.1 `
 //!
 //! With the vt100 virtual terminal, the status bar is drawn as a
 //! simple overlay on the real terminal's last row — no scroll
-//! regions needed. The virtual terminal is sized rows-1, so child
-//! output never reaches the last row.
+//! regions needed. The virtual terminal is sized below all reserved
+//! rows, so child output never reaches either overlay row.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -215,6 +216,8 @@ pub fn setup(
         pick_pastel_palette();
     }
 
+    crate::session_label::setup(project_dir, command);
+
     let safe_dir = safe_metadata_bytes(project_dir.as_os_str().as_bytes());
     let dir_bytes = safe_dir.as_slice();
     let len = dir_bytes.len().min(MAX_DIR);
@@ -255,7 +258,7 @@ pub fn setup(
     let Some((rows, cols)) = term_size() else {
         return;
     };
-    if rows < 2 {
+    if rows <= crate::session_label::reserved_rows(true) {
         return;
     }
 
@@ -345,12 +348,17 @@ pub fn teardown() {
 
     let rows = term_size().map_or(24, |(r, _)| r);
 
-    // Just clear the last row where the status bar was drawn.
-    let mut buf = [0u8; 32];
+    // Clear the overlay rows where the status bar was drawn.
+    let reserved = crate::session_label::reserved_rows(true);
+    let mut buf = [0u8; 64];
     let mut pos = 0;
+    if reserved > 1 && rows > 0 {
+        write_move_clear_row(rows - 1, &mut buf, &mut pos);
+    }
     write_move_clear_row(rows, &mut buf, &mut pos);
 
     raw_write(&buf[..pos]);
+    crate::session_label::reset();
 }
 
 /// Redraw on resize. Async-signal-safe.
@@ -361,14 +369,15 @@ pub fn redraw() {
     let Some((rows, cols)) = term_size() else {
         return;
     };
-    if rows < 2 {
+    if rows <= crate::session_label::reserved_rows(true) {
         return;
     }
     draw(rows, cols);
 }
 
-/// Render status bar overlay on the last row. Async-signal-safe.
-fn draw(rows: u16, cols: u16) {
+/// Format the host/path status bar overlay for the last row into `buf`.
+/// Returns the number of bytes written.
+fn format_statusbar_row(rows: u16, cols: u16, buf: &mut [u8]) -> usize {
     let dir_len = DIR_LEN.load(Ordering::SeqCst);
     let cmd_len = CMD_LEN.load(Ordering::SeqCst);
     let has_update = UPDATE_AVAILABLE.load(Ordering::SeqCst);
@@ -376,7 +385,6 @@ fn draw(rows: u16, cols: u16) {
     let cols = cols as usize;
     let usable_cols = cols.saturating_sub(1);
 
-    let mut buf = [0u8; 8192];
     let mut pos = 0;
 
     macro_rules! put {
@@ -388,7 +396,7 @@ fn draw(rows: u16, cols: u16) {
         }};
     }
 
-    // Move to last row + clear it: \x1b[{rows};1H\x1b[2K
+    // Move to the host/path row + clear it: \x1b[{rows};1H\x1b[2K
     put!(b"\x1b[");
     pos += write_u16(rows, &mut buf[pos..]);
     put!(b";1H");
@@ -472,15 +480,24 @@ fn draw(rows: u16, cols: u16) {
 
     let mut vis = 0;
 
-    // Leading space
-    if cols > 0 {
+    // --- HOST LABEL (Badge) ---
+    let (host_bytes, host_vis) = crate::session_label::format_host_badge(
+        left_budget,
+        style_seq,
+        &mut buf[pos..],
+    );
+    let rendered_host = host_bytes > 0;
+    pos += host_bytes;
+    vis += host_vis;
+
+    if !rendered_host && cols > 0 {
         put!(b" ");
         vis += 1;
     }
 
     // --- PWD ---
     let dir_bytes = unsafe { &DIR_BUF[..dir_len] };
-    let pwd_avail = left_budget;
+    let pwd_avail = left_budget.saturating_sub(vis);
     let pwd_vis;
 
     if dir_len == 0 || pwd_avail == 0 {
@@ -529,7 +546,7 @@ fn draw(rows: u16, cols: u16) {
     vis += pwd_vis;
 
     // --- Separator + Command ---
-    let remaining = left_budget.saturating_sub(pwd_vis);
+    let remaining = left_budget.saturating_sub(vis);
     let cmd_bytes = unsafe { &CMD_BUF[..cmd_len] };
 
     if remaining >= 4 && cmd_len > 0 {
@@ -603,6 +620,23 @@ fn draw(rows: u16, cols: u16) {
         put!(attr_state);
     }
 
+    pos
+}
+
+/// Render the session label above the host/path row when applicable, then
+/// render the existing status bar. Async-signal-safe.
+fn draw(rows: u16, cols: u16) {
+    let mut buf = [0u8; 8192];
+    let mut pos = 0;
+    if crate::session_label::session_enabled() {
+        pos += crate::session_label::format_session_row(
+            rows - 1,
+            cols,
+            style_sgr(),
+            &mut buf[pos..],
+        );
+    }
+    pos += format_statusbar_row(rows, cols, &mut buf[pos..]);
     raw_write(&buf[..pos]);
 }
 
@@ -697,5 +731,32 @@ mod tests {
         let safe = safe_metadata_bytes(b"project\x1b]52;c;secret\x07");
         assert!(!safe.contains(&0x1b));
         assert_eq!(safe, b"project?]52;c;secret?");
+    }
+
+    #[test]
+    fn format_statusbar_row_includes_host_badge() {
+        crate::session_label::set_host_for_test("rock");
+        let mut buf = [0u8; 4096];
+        let n = format_statusbar_row(24, 80, &mut buf);
+        let formatted = &buf[..n];
+
+        let expected = b"\x1b[1;7m rock \x1b[0m";
+        assert!(
+            formatted.windows(expected.len()).any(|w| w == expected),
+            "Formatted row should contain inverted bold host badge"
+        );
+    }
+
+    #[test]
+    fn format_statusbar_row_without_host() {
+        crate::session_label::set_host_for_test("");
+        let mut buf = [0u8; 4096];
+        let n = format_statusbar_row(24, 80, &mut buf);
+        let formatted = &buf[..n];
+
+        assert!(
+            !formatted.windows(7).any(|w| w == b"\x1b[1;7m"),
+            "Formatted row without host should not contain host badge"
+        );
     }
 }
