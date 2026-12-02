@@ -23,6 +23,7 @@ mod pty;
 mod run_summary;
 mod sandbox;
 mod secret;
+mod session_label;
 mod signals;
 mod ssh_restricted;
 mod statusbar;
