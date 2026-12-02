@@ -23,11 +23,16 @@
 //! Mode 2031 support probes and light/dark notifications;
 //! `--terminal-passthrough` restores raw TUI terminal behavior.
 
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::sys::termios::{self, SetArg, Termios};
-use std::os::unix::io::{AsRawFd, BorrowedFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::{Duration, Instant};
+use std::{
+    os::unix::io::{AsRawFd, BorrowedFd, OwnedFd},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
+    time::{Duration, Instant},
+};
+
+use nix::{
+    poll::{PollFd, PollFlags, PollTimeout, poll},
+    sys::termios::{self, SetArg, Termios},
+};
 
 /// Stored master raw FD for async-signal-safe resize from SIGWINCH.
 static MASTER_FD: AtomicI32 = AtomicI32::new(-1);
@@ -38,6 +43,7 @@ static STATUS_BAR_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// BEFORE forwarding SIGWINCH to the child, preventing ghost bars.
 static SIGWINCH_PENDING: AtomicBool = AtomicBool::new(false);
 const RESIZE_REDRAW_DELAY: Duration = Duration::from_millis(75);
+const SESSION_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Mark a SIGWINCH as pending. Called from the signal handler.
 pub fn set_sigwinch_pending() {
@@ -52,8 +58,8 @@ pub(crate) fn take_sigwinch_pending_for_test() -> bool {
     SIGWINCH_PENDING.swap(false, Ordering::SeqCst)
 }
 
-/// Resize the PTY slave to match the real terminal (minus one row
-/// for the status bar). Async-signal-safe: only uses ioctl + atomics.
+/// Resize the PTY slave to match the real terminal minus the rows reserved
+/// by the status-bar overlay. Async-signal-safe: only uses ioctl + atomics.
 pub fn resize_pty() {
     let master = MASTER_FD.load(Ordering::SeqCst);
     if master < 0 {
@@ -71,10 +77,11 @@ pub fn resize_pty() {
         return;
     }
     if STATUS_BAR_ACTIVE.load(Ordering::SeqCst) {
-        if ws.ws_row < 2 {
+        let reserved = crate::session_label::reserved_rows(true);
+        if ws.ws_row <= reserved {
             return;
         }
-        ws.ws_row -= 1;
+        ws.ws_row -= reserved;
     }
     unsafe {
         nix::libc::ioctl(master, nix::libc::TIOCSWINSZ, &ws);
@@ -208,6 +215,7 @@ struct IoLoop<'a> {
     content_cols: u16,
     pending_redraw: bool,
     pending_resize_redraw_at: Option<Instant>,
+    next_session_refresh_at: Instant,
     was_alt_screen: bool,
     /// Raw stdout fd. Owned by the process; we just use it for writes.
     stdout: i32,
@@ -221,8 +229,8 @@ struct IoLoop<'a> {
     /// chance to process SIGWINCH. None when disabled.
     resize_redraw_key: Option<&'a [u8]>,
     /// Extracts OSC sequences (window title, clipboard, color queries)
-    /// from the child stream so they survive the alt-screen vt100
-    /// re-render (which drops them).
+    /// from the child stream so titles can update the overlay and the
+    /// remaining sequences survive the alt-screen vt100 re-render.
     osc: OscForwarder,
     terminal_passthrough: bool,
     appearance: TerminalAppearance,
@@ -247,7 +255,8 @@ impl<'a> IoLoop<'a> {
         terminal_appearance: bool,
         status_bar: bool,
     ) -> Self {
-        let content_rows = if status_bar { init_rows - 1 } else { init_rows };
+        let content_rows =
+            init_rows - crate::session_label::reserved_rows(status_bar);
         let content_cols = init_cols;
         let parser = vt100::Parser::new(content_rows, content_cols, 0);
         let prev_screen = parser.screen().clone();
@@ -258,6 +267,7 @@ impl<'a> IoLoop<'a> {
             content_cols,
             pending_redraw: false,
             pending_resize_redraw_at: None,
+            next_session_refresh_at: Instant::now(),
             was_alt_screen: false,
             stdout: nix::libc::STDOUT_FILENO,
             master_raw,
@@ -304,11 +314,12 @@ impl<'a> IoLoop<'a> {
         }
         let (rows, cols) =
             real_term_size().unwrap_or((self.init_rows, self.init_cols));
-        if rows == 0 || (self.status_bar && rows < 2) {
+        let reserved = crate::session_label::reserved_rows(self.status_bar);
+        if rows == 0 || (self.status_bar && rows <= reserved) {
             return;
         }
         let old_content_rows = self.content_rows;
-        self.content_rows = if self.status_bar { rows - 1 } else { rows };
+        self.content_rows = rows - reserved;
         self.content_cols = cols;
         self.parser
             .screen_mut()
@@ -330,8 +341,11 @@ impl<'a> IoLoop<'a> {
             // on its own after SIGWINCH.
             write_all_raw(self.stdout, b"\x1b[r");
             if self.status_bar && old_content_rows < self.content_rows {
-                let seq = format!("\x1b[{};1H\x1b[2K", old_content_rows + 1);
-                write_all_raw(self.stdout, seq.as_bytes());
+                for offset in 1..=reserved {
+                    let seq =
+                        format!("\x1b[{};1H\x1b[2K", old_content_rows + offset);
+                    write_all_raw(self.stdout, seq.as_bytes());
+                }
             }
             if self.status_bar {
                 set_scroll_region(self.stdout, self.content_rows);
@@ -400,20 +414,27 @@ impl<'a> IoLoop<'a> {
             forward_terminal_queries(self.stdout, buf);
         }
 
-        // vt100 drops OSC strings and unrecognized CSI modes on the alt
-        // screen. With the narrow appearance opt-in, scan both screens:
-        // the primary filter removes Mode 2031 controls and probes
-        // before the scanner puts back only their exact forms.
+        // Observe OSC sequences on both screens so session titles are
+        // available even when a provider does not use the alternate screen.
+        // Forwarding runs whenever vt100 or the primary filter would strip
+        // them (alt screen, transitions, or non-passthrough primary screen);
+        // primary-screen raw passthrough already carries them natively.
+        // With the narrow appearance opt-in, also scan both screens for
+        // Mode 2031 controls and probes.
+        let allow_osc_forward = now_alt
+            || now_alt != self.was_alt_screen
+            || !self.terminal_passthrough;
         if self.appearance.allowed {
             for &b in buf {
-                self.osc.push(self.stdout, b);
+                self.osc.push(self.stdout, b, allow_osc_forward);
                 if self.osc.take_appearance_query() {
                     self.appearance.query_sent();
                 }
                 self.appearance.child_byte(self.stdout, b);
             }
-        } else if now_alt || !self.terminal_passthrough {
-            self.osc.feed(self.stdout, buf);
+        } else {
+            self.osc
+                .feed_with_policy(self.stdout, buf, allow_osc_forward);
         }
 
         if now_alt != self.was_alt_screen {
@@ -498,6 +519,7 @@ impl<'a> IoLoop<'a> {
             match nix::unistd::read(self.master_raw, buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    self.osc.feed_with_policy(self.stdout, &buf[..n], false);
                     self.parser.process(&buf[..n]);
                 }
             }
@@ -522,12 +544,24 @@ impl<'a> IoLoop<'a> {
     /// Status bar / pending redraw-key flush, run when the child is
     /// quiet (no POLLIN on master).
     fn flush_when_idle(&mut self) {
+        self.refresh_session_label();
         if self.status_bar && self.pending_redraw {
             crate::statusbar::redraw();
             self.pending_redraw = false;
         }
         self.flush_input_escape();
         self.maybe_inject_resize_key();
+    }
+
+    fn refresh_session_label(&mut self) {
+        if !self.status_bar || Instant::now() < self.next_session_refresh_at {
+            return;
+        }
+        self.next_session_refresh_at =
+            Instant::now() + SESSION_REFRESH_INTERVAL;
+        if crate::session_label::refresh() {
+            crate::statusbar::redraw();
+        }
     }
 
     /// Fire the pending resize-redraw key if its deadline has passed.
@@ -580,6 +614,7 @@ fn io_loop(
     }
     loop {
         state.handle_sigwinch();
+        state.refresh_session_label();
         state.flush_input_escape();
 
         if status_bar && crate::statusbar::take_requests() {
@@ -1750,9 +1785,9 @@ enum OscState {
 /// vt100 consumes the OSC string but does not expose or re-emit it, so
 /// on the alt-screen rendering paths (`state_diff` / `state_formatted`)
 /// a TUI's window-title update, clipboard write, or color query is
-/// silently lost. This scans the child's output byte-by-byte and
-/// forwards each complete `ESC ] <cmd> ; … (BEL | ST)` verbatim to the
-/// real terminal when `<cmd>` is forwardable (see
+/// silently lost. This scans the child's output byte-by-byte, observes
+/// complete title sequences, and forwards the other allowed sequences
+/// verbatim when the current path permits it (see
 /// [`OscForwarder::is_forwardable`]).
 ///
 /// State persists across reads on purpose: a base64 OSC 52 selection
@@ -1769,6 +1804,7 @@ struct OscForwarder {
     passthrough: bool,
     appearance: bool,
     appearance_query_sent: bool,
+    forward_current: bool,
 }
 const TMUX_APPEARANCE_QUERY: &[u8] = b"\x1bPtmux;\x1b\x1b]11;?\x07\x1b\\";
 
@@ -1780,27 +1816,36 @@ impl OscForwarder {
             passthrough,
             appearance,
             appearance_query_sent: false,
+            forward_current: false,
         }
     }
 
     fn reset(&mut self) {
         self.state = OscState::Ground;
         self.buf.clear();
+        self.forward_current = false;
     }
 
     /// Forward the captured sequence only if its OSC command number is
     /// in the allowlist (with passthrough) or it is a safe window title
     /// (without); always reset afterwards.
     fn flush(&mut self, fd: i32) {
-        if self.passthrough {
-            if Self::is_forwardable(&self.buf) {
+        if crate::session_label::observe_osc(&self.buf)
+            && crate::statusbar::is_active()
+        {
+            crate::statusbar::request_redraw();
+        }
+        if self.forward_current {
+            if self.passthrough {
+                if Self::is_forwardable(&self.buf) {
+                    write_all_raw(fd, &self.buf);
+                }
+            } else if self.appearance && Self::is_appearance_query(&self.buf) {
                 write_all_raw(fd, &self.buf);
+                self.appearance_query_sent = true;
+            } else if let Some(title) = Self::sanitized_title(&self.buf) {
+                write_all_raw(fd, &title);
             }
-        } else if self.appearance && Self::is_appearance_query(&self.buf) {
-            write_all_raw(fd, &self.buf);
-            self.appearance_query_sent = true;
-        } else if let Some(title) = Self::sanitized_title(&self.buf) {
-            write_all_raw(fd, &title);
         }
         self.reset();
     }
@@ -1872,17 +1917,23 @@ impl OscForwarder {
         false
     }
 
+    #[cfg(test)]
     fn feed(&mut self, fd: i32, data: &[u8]) {
+        self.feed_with_policy(fd, data, true);
+    }
+
+    fn feed_with_policy(&mut self, fd: i32, data: &[u8], allow_forward: bool) {
         for &b in data {
-            self.push(fd, b);
+            self.push(fd, b, allow_forward);
         }
     }
 
-    fn push(&mut self, fd: i32, b: u8) {
+    fn push(&mut self, fd: i32, b: u8, allow_forward: bool) {
         match self.state {
             OscState::Ground => {
                 if b == 0x1b {
                     self.buf.push(b);
+                    self.forward_current = allow_forward;
                     self.state = OscState::Esc;
                 }
             }
@@ -1897,6 +1948,7 @@ impl OscForwarder {
                     // Another ESC — keep waiting for the ']'.
                     self.buf.clear();
                     self.buf.push(b);
+                    self.forward_current = allow_forward;
                 } else {
                     self.reset();
                 }
@@ -2091,11 +2143,13 @@ fn run_with_passthrough(
     use std::os::unix::process::CommandExt;
 
     let (rows, cols) = real_term_size().unwrap_or((24, 80));
-    if rows == 0 || (status_bar && rows < 2) {
+    let reserved = crate::session_label::reserved_rows(status_bar);
+    if rows == 0 || (status_bar && rows <= reserved) {
         return Err("Terminal too small for status bar".into());
     }
 
     // PTY pair was allocated by the caller (see [`open`]).
+    let slave_path = pty.slave_path();
     let master = pty.0.master;
     let slave = pty.0.slave;
 
@@ -2110,8 +2164,8 @@ fn run_with_passthrough(
         );
     }
 
-    // Reserve a row only when the status overlay is active.
-    set_initial_size(&master, if status_bar { rows - 1 } else { rows }, cols);
+    // Reserve overlay rows only when the status bar is active.
+    set_initial_size(&master, rows - reserved, cols);
 
     // Only interactive stdin needs raw mode. A pipe/file stays inherited by
     // the child, including its natural EOF, while output still uses the PTY.
@@ -2152,6 +2206,7 @@ fn run_with_passthrough(
         crate::signals::spawn_supervised(cmd, supervision_gate, spawn_bracket)?;
 
     let pid = child.id() as i32;
+    crate::session_label::set_child_process(pid, slave_path.as_deref());
     MASTER_FD.store(master_raw, Ordering::SeqCst);
     STATUS_BAR_ACTIVE.store(status_bar, Ordering::SeqCst);
 
@@ -2318,9 +2373,9 @@ mod tests {
         assert!(!parser.screen().hide_cursor());
     }
 
-    use super::ends_at_ground_state;
-    use super::forward_terminal_queries;
     use std::os::unix::io::AsRawFd;
+
+    use super::{ends_at_ground_state, forward_terminal_queries};
 
     fn capture_kbd_forward(data: &[u8]) -> Vec<u8> {
         let (r, w) = nix::unistd::pipe().unwrap();
