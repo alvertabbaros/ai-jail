@@ -9,7 +9,7 @@ USAGE:
     ai-jail [OPTIONS] [--] [COMMAND [ARGS...]]
 
 COMMANDS (positional):
-    gemini, claude, codex, opencode, crush, soulforge, grok, pi, jcode,
+    gemini, claude, codex, agy, opencode, crush, soulforge, grok, pi, jcode,
     kimi, kiro-cli, devin, bash
                                             Known AI tool presets
     status                                 Show current effective config
