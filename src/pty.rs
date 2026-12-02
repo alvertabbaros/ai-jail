@@ -230,6 +230,11 @@ struct IoLoop<'a> {
     status_bar: bool,
     /// `CSI 6 n` split across reads of the child PTY.
     cursor_requests: CursorRequestParser,
+    /// Margin resets in the child output, split across reads.
+    margin_resets: MarginResetScanner,
+    /// A margin reset was seen and the scroll region still has to be
+    /// re-established, once the output is back at ground state.
+    pending_region_repair: bool,
 }
 
 impl<'a> IoLoop<'a> {
@@ -267,6 +272,8 @@ impl<'a> IoLoop<'a> {
             primary_filter: TerminalFilter::new(),
             status_bar,
             cursor_requests: CursorRequestParser::default(),
+            margin_resets: MarginResetScanner::default(),
+            pending_region_repair: false,
         }
     }
 
@@ -336,6 +343,8 @@ impl<'a> IoLoop<'a> {
 
         self.prev_screen = screen.clone();
         self.was_alt_screen = on_alt;
+        // Both paths above set the scroll region themselves.
+        self.pending_region_repair = false;
         if self.status_bar {
             crate::statusbar::update_terminal_state(screen);
             crate::statusbar::redraw();
@@ -365,6 +374,9 @@ impl<'a> IoLoop<'a> {
             buf,
             true,
         );
+        // Every read, on either screen, so a control split across reads
+        // is still recognized.
+        let margin_reset = self.margin_resets.feed(buf);
         let screen = self.parser.screen();
         let now_alt = screen.alternate_screen();
         // Answer from the vt100 cursor unless this chunk is delivered
@@ -405,7 +417,9 @@ impl<'a> IoLoop<'a> {
         }
 
         if now_alt != self.was_alt_screen {
-            // Alt screen transition: full re-render.
+            // Alt screen transition: full re-render, which sets the
+            // scroll region itself.
+            self.pending_region_repair = false;
             if now_alt {
                 write_all_raw(self.stdout, b"\x1b[r");
             } else {
@@ -425,7 +439,8 @@ impl<'a> IoLoop<'a> {
             write_all_raw(self.stdout, &output);
             self.was_alt_screen = now_alt;
         } else if now_alt {
-            // Alt screen: cursor-addressed diff.
+            // Alt screen: cursor-addressed diff, over the whole screen.
+            self.pending_region_repair = false;
             let diff = screen.state_diff(&self.prev_screen);
             write_all_raw(self.stdout, &diff);
         } else {
@@ -436,14 +451,22 @@ impl<'a> IoLoop<'a> {
                 let filtered = self.primary_filter.feed(buf);
                 write_all_raw(self.stdout, &filtered);
             }
-            // Re-establish scroll region in case child output contained
-            // a reset. Only inject when the output ends at ground state
-            // — otherwise our escapes corrupt an in-progress CSI/OSC.
-            // DECSTBM (\x1b[1;Nr) moves the cursor home as a side
-            // effect; restore via absolute CUP, NOT DECSC/DECRC (which
-            // on macOS also save/restore scroll margins and would undo
-            // the repair).
-            if self.status_bar && ends_at_ground_state(buf) {
+            // Re-establish the scroll region only after child output
+            // that reset it (see [`MarginResetScanner`]): the restore
+            // trusts vt100's cursor, which can be wrong. Only inject when
+            // the output ends at ground state — otherwise our escapes
+            // corrupt an in-progress CSI/OSC. DECSTBM (\x1b[1;Nr) moves
+            // the cursor home as a side effect; restore via absolute CUP,
+            // NOT DECSC/DECRC (which on macOS also save/restore scroll
+            // margins and would undo the repair).
+            if margin_reset {
+                self.pending_region_repair = true;
+            }
+            if self.status_bar
+                && self.pending_region_repair
+                && ends_at_ground_state(buf)
+            {
+                self.pending_region_repair = false;
                 let (row, col) = self.parser.screen().cursor_position();
                 set_scroll_region(self.stdout, self.content_rows);
                 let seq = format!("\x1b[{};{}H", row + 1, col + 1);
@@ -783,6 +806,141 @@ impl CursorRequestParser {
             b'\\' | 0x9c => CursorReqState::Ground,
             0x1b => CursorReqState::StringEsc,
             _ => CursorReqState::String,
+        }
+    }
+}
+
+/// Parser state for [`MarginResetScanner`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MarginState {
+    #[default]
+    Ground,
+    Esc,
+    /// `ESC` followed by an intermediate (`ESC ( B`, ...): never RIS.
+    EscIntermediate,
+    Csi,
+    /// OSC, DCS, SOS, PM, or APC. Their text is not a control.
+    String,
+    /// Saw `ESC` inside a string, waiting for ST (`\`) or another byte.
+    StringEsc,
+}
+
+/// Notices, across reads of the child PTY, the controls that reset the
+/// real terminal's scroll margins and so expose the status bar row:
+/// DECSTBM (`CSI Ps ; Ps r`, any parameters), DECSTR (`CSI ! p`), and
+/// RIS (`ESC c`). The proxy re-establishes its scroll region only after
+/// one of these, never after ordinary output: restoring the cursor
+/// afterwards needs vt100's idea of where it is, and vt100 ignores
+/// cursor-moving controls that real terminals implement (REP, HPA,
+/// CBT). Bubble Tea v2's renderer emits them for `TERM=alacritty` and
+/// others, so a restore after every read moved the cursor away from
+/// where the child left it and the child's next relative moves drew in
+/// the wrong cells until a resize repainted the screen.
+///
+/// Only 7-bit sequences are recognized: in UTF-8 output `0x9b` is also
+/// a continuation byte (e.g. in U+251B), and the primary filter drops
+/// 8-bit C1 controls anyway unless terminal passthrough is on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MarginResetScanner {
+    state: MarginState,
+    /// The CSI has a private marker (`<`, `=`, `>`, `?`): `CSI ? Pm r`
+    /// restores DEC private modes, it is not DECSTBM.
+    private: bool,
+    /// The CSI's intermediate byte, if any (`!` for DECSTR).
+    intermediate: Option<u8>,
+}
+
+impl MarginResetScanner {
+    /// Whether `data` completes at least one margin-resetting control.
+    fn feed(&mut self, data: &[u8]) -> bool {
+        let mut reset = false;
+        for &b in data {
+            reset |= self.step(b);
+        }
+        reset
+    }
+
+    fn step(&mut self, b: u8) -> bool {
+        let (next, reset) = match self.state {
+            MarginState::Ground => (Self::ground(b), false),
+            MarginState::Esc => self.after_esc(b),
+            MarginState::EscIntermediate => (Self::esc_intermediate(b), false),
+            MarginState::Csi => self.csi(b),
+            MarginState::String => (Self::string(b), false),
+            MarginState::StringEsc => (Self::string_esc(b), false),
+        };
+        self.state = next;
+        reset
+    }
+
+    fn ground(b: u8) -> MarginState {
+        if b == 0x1b {
+            MarginState::Esc
+        } else {
+            MarginState::Ground
+        }
+    }
+
+    fn after_esc(&mut self, b: u8) -> (MarginState, bool) {
+        match b {
+            b'[' => {
+                self.private = false;
+                self.intermediate = None;
+                (MarginState::Csi, false)
+            }
+            b']' | b'P' | b'X' | b'^' | b'_' => (MarginState::String, false),
+            b'c' => (MarginState::Ground, true),
+            0x1b => (MarginState::Esc, false),
+            0x20..=0x2f => (MarginState::EscIntermediate, false),
+            _ => (MarginState::Ground, false),
+        }
+    }
+
+    fn esc_intermediate(b: u8) -> MarginState {
+        match b {
+            0x1b => MarginState::Esc,
+            0x20..=0x2f => MarginState::EscIntermediate,
+            _ => MarginState::Ground,
+        }
+    }
+
+    fn csi(&mut self, b: u8) -> (MarginState, bool) {
+        match b {
+            0x3c..=0x3f => {
+                self.private = true;
+                (MarginState::Csi, false)
+            }
+            0x30..=0x3b => (MarginState::Csi, false),
+            0x20..=0x2f => {
+                self.intermediate = Some(b);
+                (MarginState::Csi, false)
+            }
+            0x40..=0x7e => {
+                let reset = !self.private
+                    && matches!(
+                        (self.intermediate, b),
+                        (None, b'r') | (Some(b'!'), b'p')
+                    );
+                (MarginState::Ground, reset)
+            }
+            0x1b => (MarginState::Esc, false),
+            _ => (MarginState::Csi, false),
+        }
+    }
+
+    fn string(b: u8) -> MarginState {
+        match b {
+            0x07 => MarginState::Ground,
+            0x1b => MarginState::StringEsc,
+            _ => MarginState::String,
+        }
+    }
+
+    fn string_esc(b: u8) -> MarginState {
+        match b {
+            b'\\' => MarginState::Ground,
+            0x1b => MarginState::StringEsc,
+            _ => MarginState::String,
         }
     }
 }
@@ -2496,6 +2654,21 @@ mod tests {
         appearance: bool,
         chunks: &[&[u8]],
     ) -> Vec<u8> {
+        rendered_chunks(passthrough, appearance, false, chunks)
+    }
+
+    /// The same, with the status bar's scroll region (24 rows, so the
+    /// region is rows 1 to 23).
+    fn rendered_with_status_bar(chunks: &[&[u8]]) -> Vec<u8> {
+        rendered_chunks(false, false, true, chunks)
+    }
+
+    fn rendered_chunks(
+        passthrough: bool,
+        appearance: bool,
+        status_bar: bool,
+        chunks: &[&[u8]],
+    ) -> Vec<u8> {
         let (master_r, master_w) = nix::unistd::pipe().unwrap();
         let (out_r, out_w) = nix::unistd::pipe().unwrap();
         let mut io = super::IoLoop::new(
@@ -2505,7 +2678,7 @@ mod tests {
             None,
             passthrough,
             appearance,
-            false,
+            status_bar,
         );
         io.stdout = out_w.as_raw_fd();
         for chunk in chunks {
@@ -3257,5 +3430,88 @@ mod tests {
         // after set_scroll_region — complete CSI, ends at ground.
         assert!(ends_at_ground_state(b"\x1b[12;1H"));
         assert!(ends_at_ground_state(b"\x1b[1;80H"));
+    }
+
+    #[test]
+    fn margin_reset_scanner_recognizes_each_reset() {
+        for seq in [&b"\x1b[r"[..], b"\x1b[1;20r", b"\x1b[!p", b"\x1bc"] {
+            let mut scanner = super::MarginResetScanner::default();
+            assert!(scanner.feed(seq), "missed {seq:?}");
+        }
+    }
+
+    #[test]
+    fn margin_reset_scanner_ignores_everything_else() {
+        for seq in [
+            &b"plain text with r, p and c"[..],
+            b"\x1b[31mred\x1b[0m",
+            // REP and HPA, which vt100 ignores.
+            b"ab\x1b[5bZ",
+            b"\x1b[10`",
+            // XTRESTORE and a private SGR, not DECSTBM.
+            b"\x1b[?1r",
+            b"\x1b[>4;1m",
+            // DECSCUSR has an intermediate, so its `q` is no DECSTR.
+            b"\x1b[2 q",
+            // Text of a string, and a charset designation.
+            b"\x1b]0;r c\x07",
+            b"\x1b]0;\x1bc\x1b\\",
+            b"\x1b(c",
+            // U+251B carries 0x9b, the 8-bit CSI, as a continuation byte.
+            "\u{251b}r".as_bytes(),
+        ] {
+            let mut scanner = super::MarginResetScanner::default();
+            assert!(!scanner.feed(seq), "false reset in {seq:?}");
+        }
+    }
+
+    #[test]
+    fn margin_reset_scanner_joins_split_reads() {
+        let mut scanner = super::MarginResetScanner::default();
+        assert!(!scanner.feed(b"\x1b[1;2"));
+        assert!(scanner.feed(b"0r"));
+        let mut scanner = super::MarginResetScanner::default();
+        assert!(!scanner.feed(b"\x1b"));
+        assert!(scanner.feed(b"c"));
+    }
+
+    #[test]
+    fn status_bar_leaves_the_cursor_to_the_child_without_a_reset() {
+        // REP: the real terminal ends on column 9, vt100 on column 4.
+        // Restoring vt100's cursor here was what misaligned agy's
+        // Bubble Tea renderer until the window was resized.
+        let out = rendered_with_status_bar(&[b"ab\x1b[5bZ"]);
+        assert_eq!(out, b"ab\x1b[5bZ");
+    }
+
+    #[test]
+    fn status_bar_region_is_restored_after_a_reset() {
+        let out = rendered_with_status_bar(&[b"\x1b[rX"]);
+        assert!(
+            out.ends_with(b"\x1b[1;23r\x1b[1;2H"),
+            "no region repair in {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    #[test]
+    fn status_bar_region_repair_waits_for_ground_state() {
+        // The reset completes in the first read, which ends inside an
+        // OSC: the repair waits for the read that finishes it.
+        let out = rendered_with_status_bar(&[b"\x1b[r\x1b]0;ti", b"tle\x07X"]);
+        let region = b"\x1b[1;23r";
+        let at = out
+            .windows(region.len())
+            .position(|w| w == region)
+            .expect("no region repair");
+        assert!(
+            out[..at].ends_with(b"tle\x07X"),
+            "repair before the OSC ended: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(
+            out.windows(region.len()).filter(|w| *w == region).count(),
+            1
+        );
     }
 }
