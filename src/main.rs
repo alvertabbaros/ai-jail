@@ -29,6 +29,7 @@ mod ssh_restricted;
 mod statusbar;
 #[cfg(target_os = "linux")]
 mod teardown;
+mod terminal_prompt;
 
 #[cfg(test)]
 mod test_utils;
@@ -60,14 +61,27 @@ const HOST_PROMPT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(60);
 
 /// Interactive host prompt (`--prompt-hosts`) for the egress proxy, never
-/// under `--lockdown`. Without a trusted `notify-send`, hosts outside the
-/// allowlist stay refused as before.
+/// under `--lockdown`. Over SSH it asks in the status bar, because a desktop
+/// notification would open on a screen nobody is watching. Without the bar
+/// and without a trusted `notify-send`, hosts outside the allowlist stay
+/// refused as before.
 #[cfg(target_os = "linux")]
 fn host_prompt(
     config: &config::Config,
+    status_bar: bool,
 ) -> Option<std::sync::Arc<dyn proxy::HostPrompt>> {
     if !config.prompt_hosts_enabled() || config.lockdown_enabled() {
         return None;
+    }
+    let label = command::effective_name(&config.command)
+        .unwrap_or("the agent")
+        .to_string();
+    // `status_bar` implies that stdin is a terminal.
+    if status_bar && std::env::var_os("SSH_CONNECTION").is_some() {
+        return Some(std::sync::Arc::new(terminal_prompt::TerminalPrompt {
+            label,
+            timeout: HOST_PROMPT_TIMEOUT,
+        }));
     }
     let Some(program) = sandbox::bwrap::trusted_system_binary("notify-send")
     else {
@@ -77,9 +91,6 @@ fn host_prompt(
         );
         return None;
     };
-    let label = command::effective_name(&config.command)
-        .unwrap_or("the agent")
-        .to_string();
     Some(std::sync::Arc::new(proxy::NotifySendPrompt {
         program,
         label,
@@ -2334,6 +2345,25 @@ fn run(
     // Prepare sandbox resources (temp hosts file on Linux, no-op on macOS)
     let guard = sandbox::prepare()?;
 
+    // The status bar needs stdio attached to a terminal. Decided before
+    // the egress proxy starts, because its host prompt may use the bar.
+    let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let needs_direct_tty = command_needs_direct_tty(&config.command);
+    let multiplexer = running_inside_multiplexer();
+    // Auto-skip the ai-jail status bar / PTY proxy inside a
+    // multiplexer unless the user explicitly opted in via -s,
+    // --status-bar=..., or `no_status_bar = false` in config.
+    let explicit_status_bar =
+        cli.status_bar_style.is_some() || config.no_status_bar == Some(false);
+    let multiplexer_skip = multiplexer.is_some() && !explicit_status_bar;
+    let use_status_bar = config.status_bar_enabled()
+        && stdout_is_tty
+        && stdin_is_tty
+        && !cli.exec
+        && !needs_direct_tty
+        && !multiplexer_skip;
+
     // Filtered egress: the CONNECT proxy runs as threads in this
     // supervisor process. On Linux the sandbox reaches it through the
     // bind-mounted Unix socket and the in-sandbox bridge; on macOS the
@@ -2364,7 +2394,7 @@ fn run(
         proxy_config.egress = egress_log.clone();
         proxy_config.stats = std::sync::Arc::clone(&egress_stats);
         proxy_config.drain_on_exit = egress_log.is_some() || summary.is_some();
-        proxy_config.prompt = host_prompt(config);
+        proxy_config.prompt = host_prompt(config, use_status_bar);
         let proxy_config = launch_runner.finish_proxy_config(proxy_config);
         let socket = proxy::default_socket_path();
         let proxy = proxy::Proxy::start(proxy_config, Some(&socket))
@@ -2543,9 +2573,6 @@ fn run(
 
     output::info(&format!("Jail Active: {}", project_dir.display()));
 
-    // Set up status bar if enabled and stdio is attached to a terminal
-    let stdout_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
-    let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     if exec_requires_terminal_passthrough(
         cli.exec,
         stdout_is_tty,
@@ -2555,20 +2582,6 @@ fn run(
             "--exec on a terminal requires --terminal-passthrough".into()
         );
     }
-    let needs_direct_tty = command_needs_direct_tty(&config.command);
-    let multiplexer = running_inside_multiplexer();
-    // Auto-skip the ai-jail status bar / PTY proxy inside a
-    // multiplexer unless the user explicitly opted in via -s,
-    // --status-bar=..., or `no_status_bar = false` in config.
-    let explicit_status_bar =
-        cli.status_bar_style.is_some() || config.no_status_bar == Some(false);
-    let multiplexer_skip = multiplexer.is_some() && !explicit_status_bar;
-    let use_status_bar = config.status_bar_enabled()
-        && stdout_is_tty
-        && stdin_is_tty
-        && !cli.exec
-        && !needs_direct_tty
-        && !multiplexer_skip;
     // Even without the overlay, interactive children use a PTY proxy so the
     // host terminal never accepts escape sequences directly from the sandbox.
     // The decision keys on stdout: piped stdin + terminal stdout still
