@@ -608,7 +608,9 @@ impl<'a> IoLoop<'a> {
         self.next_session_refresh_at =
             Instant::now() + SESSION_REFRESH_INTERVAL;
         if crate::session_label::refresh() {
-            crate::statusbar::redraw();
+            // Defer the overlay write to the idle flush so a background
+            // label change never interrupts an in-progress child frame.
+            self.pending_redraw = true;
         }
     }
 

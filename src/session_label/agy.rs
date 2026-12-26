@@ -1,6 +1,12 @@
 //! Antigravity CLI (AGY) session identity and title adapter.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime},
+};
 
 use super::{
     activate_session_id, active_session_id, file_len, looks_like_uuid, process,
@@ -8,7 +14,35 @@ use super::{
     store_source_offset, stored_project,
 };
 
+const FD_RESCAN_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct AgyCache {
+    log_path: Option<PathBuf>,
+    log_len: u64,
+    log_modified: Option<SystemTime>,
+    last_fd_scan: Option<Instant>,
+    history_stamp: Option<(u64, Option<SystemTime>)>,
+    history_session_id: Option<String>,
+}
+
+static CACHE: Mutex<AgyCache> = Mutex::new(AgyCache {
+    log_path: None,
+    log_len: 0,
+    log_modified: None,
+    last_fd_scan: None,
+    history_stamp: None,
+    history_session_id: None,
+});
+
+pub(super) fn reset() {
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = AgyCache::default();
+    }
+}
+
 pub(super) fn setup(project_dir: &Path, command: &[String]) {
+    reset();
     if let Some(session_id) = conversation_id(command) {
         activate_session_id(session_id);
         let _ = refresh();
@@ -32,12 +66,30 @@ pub(super) fn refresh() -> bool {
     if let Some(session_id) = active_conversation_id(&home) {
         changed |= activate_session_id(&session_id);
     }
-    let Ok(history) = std::fs::read_to_string(home.join("history.jsonl"))
-    else {
+
+    let history_path = home.join("history.jsonl");
+    let Ok(meta) = std::fs::metadata(&history_path) else {
         return changed;
     };
+    let stamp = (meta.len(), meta.modified().ok());
+    let current_session = active_session_id();
+    if !changed
+        && let Ok(cache) = CACHE.lock()
+        && cache.history_stamp == Some(stamp)
+        && cache.history_session_id == current_session
+    {
+        return false;
+    }
 
-    let session_id = if let Some(session_id) = active_session_id() {
+    let Ok(history) = std::fs::read_to_string(&history_path) else {
+        return changed;
+    };
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.history_stamp = Some(stamp);
+        cache.history_session_id = current_session.clone();
+    }
+
+    let session_id = if let Some(session_id) = current_session {
         session_id
     } else {
         let Some(project) = stored_project() else {
@@ -50,6 +102,9 @@ pub(super) fn refresh() -> bool {
             return changed;
         };
         changed |= activate_session_id(&session_id);
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.history_session_id = Some(session_id);
+        }
         return changed | store_session(&sanitize_title(name.as_bytes()));
     };
 
@@ -98,17 +153,78 @@ fn last_conversation(project_dir: &Path) -> Option<String> {
 }
 
 fn active_conversation_id(home: &Path) -> Option<String> {
-    let log_dir = home.join("log");
-    process::open_files()
-        .into_iter()
-        .filter(|file| {
-            file.path.parent() == Some(log_dir.as_path())
-                && file.path.extension().and_then(|value| value.to_str())
-                    == Some("log")
-        })
-        .max_by_key(|file| file.fd)
-        .and_then(|file| std::fs::read_to_string(file.path).ok())
-        .and_then(|contents| conversation_from_log(&contents))
+    let now = Instant::now();
+    let cached_path = CACHE.lock().ok().and_then(|cache| {
+        let fresh = cache.last_fd_scan.is_some_and(|t| {
+            now.saturating_duration_since(t) < FD_RESCAN_INTERVAL
+        });
+        fresh.then(|| cache.log_path.clone()).flatten()
+    });
+
+    let path = if let Some(path) = cached_path
+        && path.exists()
+    {
+        path
+    } else {
+        let log_dir = home.join("log");
+        let found = process::open_files()
+            .into_iter()
+            .filter(|file| {
+                file.path.parent() == Some(log_dir.as_path())
+                    && file.path.extension().and_then(|value| value.to_str())
+                        == Some("log")
+            })
+            .max_by_key(|file| file.fd)
+            .map(|file| file.path);
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.last_fd_scan = Some(now);
+            if cache.log_path != found {
+                cache.log_path = found.clone();
+                cache.log_len = 0;
+                cache.log_modified = None;
+            }
+        }
+        found?
+    };
+
+    let meta = std::fs::metadata(&path).ok()?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let prev_len = {
+        let cache = CACHE.lock().ok()?;
+        if cache.log_path.as_deref() == Some(path.as_path())
+            && cache.log_len == len
+            && cache.log_modified == modified
+        {
+            return None;
+        }
+        if cache.log_path.as_deref() == Some(path.as_path())
+            && len > cache.log_len
+        {
+            // Back up slightly so a marker split across flushes still matches.
+            cache.log_len.saturating_sub(128)
+        } else {
+            0
+        }
+    };
+
+    let contents = read_tail_string(&path, prev_len)?;
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.log_path = Some(path);
+        cache.log_len = len;
+        cache.log_modified = modified;
+    }
+    conversation_from_log(&contents)
+}
+
+fn read_tail_string(path: &Path, offset: u64) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn conversation_from_log(contents: &str) -> Option<String> {
@@ -139,6 +255,7 @@ fn latest_rename(
 
     contents
         .lines()
+        .filter(|line| line.contains("/rename "))
         .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
         .filter(|entry| {
             session_id
@@ -206,5 +323,23 @@ mod tests {
             conversation_from_log(log).as_deref(),
             Some("403fe65c-94e2-489e-95b2-06c7969bf54d")
         );
+    }
+
+    #[test]
+    fn read_tail_string_reads_only_appended_slice() {
+        let path = std::env::temp_dir()
+            .join(format!("ai-jail-agy-tail-test-{}.log", std::process::id()));
+        let first =
+            "Streaming conversation 31e4b9ee-a505-4d67-8ee7-ae15dd66c269\n";
+        let second =
+            "Streaming conversation 403fe65c-94e2-489e-95b2-06c7969bf54d\n";
+        std::fs::write(&path, format!("{first}{second}")).unwrap();
+        let tail = read_tail_string(&path, first.len() as u64).unwrap();
+        assert_eq!(tail, second);
+        assert_eq!(
+            conversation_from_log(&tail).as_deref(),
+            Some("403fe65c-94e2-489e-95b2-06c7969bf54d")
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

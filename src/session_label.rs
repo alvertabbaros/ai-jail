@@ -69,6 +69,8 @@ pub(crate) fn reset() {
     SESSION_ID_ACTIVE.store(0, Ordering::SeqCst);
     SOURCE_OFFSET.store(0, Ordering::SeqCst);
     PROJECT_LEN.store(0, Ordering::SeqCst);
+    agy::reset();
+    codex::reset();
     process::reset();
     view::reset();
 }
@@ -285,6 +287,8 @@ pub(crate) fn set_agent_for_test(agent: Option<&str>) {
     SESSION_ID_ACTIVE.store(0, Ordering::SeqCst);
     SOURCE_OFFSET.store(0, Ordering::SeqCst);
     PROJECT_LEN.store(0, Ordering::SeqCst);
+    agy::reset();
+    codex::reset();
     process::reset();
 }
 

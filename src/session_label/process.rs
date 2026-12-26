@@ -33,11 +33,10 @@ pub(super) fn reset() {
 
 #[cfg(target_os = "linux")]
 pub(super) fn open_files() -> Vec<OpenFile> {
-    let tty = CHILD_TTY.lock().ok().and_then(|stored| stored.clone());
-    let mut processes =
-        tty.as_deref().map(processes_on_tty).unwrap_or_default();
+    let mut processes = descendants(CHILD_PID.load(Ordering::SeqCst));
     if processes.is_empty() {
-        processes = descendants(CHILD_PID.load(Ordering::SeqCst));
+        let tty = CHILD_TTY.lock().ok().and_then(|stored| stored.clone());
+        processes = tty.as_deref().map(processes_on_tty).unwrap_or_default();
     }
 
     processes
@@ -101,13 +100,21 @@ fn descendants(root_pid: i32) -> Vec<i32> {
             continue;
         }
         processes.push(pid);
-        let children_path = format!("/proc/{pid}/task/{pid}/children");
-        if let Ok(children) = std::fs::read_to_string(children_path) {
-            pending.extend(
-                children
-                    .split_whitespace()
-                    .filter_map(|value| value.parse::<i32>().ok()),
-            );
+        // Walk every thread's `children` list, not just `task/{pid}`,
+        // because multi-threaded runtimes (such as Go) fork from worker
+        // threads.
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let children_path = task.path().join("children");
+            if let Ok(children) = std::fs::read_to_string(children_path) {
+                pending.extend(
+                    children
+                        .split_whitespace()
+                        .filter_map(|value| value.parse::<i32>().ok()),
+                );
+            }
         }
     }
     processes
