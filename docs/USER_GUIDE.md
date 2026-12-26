@@ -580,6 +580,18 @@ mounts and a mountpoint pin on `.git` block in-place edits, file replacement,
 and renaming `.git` in existing repositories (use `--map .git` / `--ro-map .git`
 or `--lockdown` when untrusted code must not write anywhere inside `.git`).
 
+## Host prompts
+
+On Linux, `--prompt-hosts` asks before filtered egress refuses ports 443 and 80
+of a host outside the allowlist. It normally asks with a desktop notification.
+When ai-jail runs in an SSH session (`SSH_CONNECTION` is set) with its status
+bar active, the question replaces the status bar row instead, with a bell: press
+`Ctrl-]` and then `a` to allow or `d` to deny. Any other key after `Ctrl-]`
+cancels the chord and goes to the agent. With no question on screen, every key,
+`Ctrl-]` included, goes to the agent. No answer within 60 seconds refuses that
+connection. The status bar is off by default inside tmux and Zellij; pass `-s`
+there to get the question in the terminal.
+
 ## Linked worktrees
 
 By default the saved policy is keyed by the canonical path of the directory

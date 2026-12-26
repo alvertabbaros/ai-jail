@@ -290,6 +290,21 @@ impl HostPrompt for NotifySendPrompt {
     }
 }
 
+/// A project config may choose the command name. Keep that untrusted text
+/// from adding markup or extra lines to an authorization prompt.
+pub(crate) fn prompt_label(label: &str) -> &str {
+    if !label.is_empty()
+        && label.len() <= 80
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+    {
+        label
+    } else {
+        "the sandboxed command"
+    }
+}
+
 /// Notification summary and body. An internal host is called out in the
 /// summary and its addresses are listed, since approving it opens part of
 /// the local network to the sandbox.
@@ -299,18 +314,7 @@ fn notify_text(
     port: u16,
     internal: &[IpAddr],
 ) -> (String, String) {
-    // A project config may choose the command name. Keep that untrusted text
-    // from adding markup or extra lines to an authorization prompt.
-    let label = if !label.is_empty()
-        && label.len() <= 80
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-    {
-        label
-    } else {
-        "the sandboxed command"
-    };
+    let label = prompt_label(label);
     if internal.is_empty() {
         return (
             format!("ai-jail: {label} wants to reach a new host"),

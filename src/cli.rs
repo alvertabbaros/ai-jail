@@ -197,6 +197,8 @@ OPTIONS:
                                    notification (notify-send) about unlisted hosts on
                                    ports 443 and 80. Allow/Deny holds for the session.
                                    No answer refuses only that connection.
+                                   Over SSH with the status bar on, the question is
+                                   drawn there: Ctrl-] then a allows, d denies.
                                    (Linux only, default off, off under --lockdown)
     --allow-private-host <HOST[:PORT]>
                                    Like --allow-host, with private, ULA, or CGNAT

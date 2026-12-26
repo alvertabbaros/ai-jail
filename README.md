@@ -352,6 +352,11 @@ like `--allow-private-host`. Loopback, link-local, multicast, unspecified, and
 cloud-metadata answers are refused without asking. Repository policy cannot
 enable it, and `--lockdown` disables it.
 
+In an SSH session (`SSH_CONNECTION` is set) with the status bar active, the
+question is drawn in the status bar instead of a notification: `Ctrl-]` then
+`a` allows and `d` denies. Those keys reach the agent as usual when no question
+is waiting. Inside tmux or Zellij, pass `-s` to turn the status bar on.
+
 ### Phantom credentials: `--secret KEY=host`
 
 With filtered egress on, `--secret ANTHROPIC_API_KEY=api.anthropic.com`
@@ -1099,7 +1104,7 @@ ai-jail [OPTIONS] [--] [COMMAND [ARGS...]]
 --publish-port PORT             expose the sandbox's 127.0.0.1:PORT on the host's 127.0.0.1:PORT (Linux, repeatable)
 --allow-private-host HOST[:PORT]
                                allow private/ULA/CGNAT egress on ports 443 and 80 or the named port (repeatable)
---prompt-hosts / --no-prompt-hosts  ask via a desktop notification before refusing an unlisted host (Linux, default off)
+--prompt-hosts / --no-prompt-hosts  ask via a desktop notification (status bar over SSH) before refusing an unlisted host (Linux, default off)
 --inherit-env / --no-inherit-env  pass the full parent environment (default: allowlist)
 --update-check / --no-update-check  host-side version check (default off)
 --lockdown / --no-lockdown      strict read-only mode, no network by default

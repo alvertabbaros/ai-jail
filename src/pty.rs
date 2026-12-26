@@ -569,6 +569,14 @@ impl<'a> IoLoop<'a> {
         self.prev_screen = screen.clone();
         if self.status_bar {
             crate::statusbar::update_terminal_state(screen);
+            // An agent that animates while it waits is never idle, and the
+            // child can write over the bar on the primary screen: do not
+            // leave a host question to the idle redraw.
+            if crate::terminal_prompt::is_pending()
+                && (now_alt || ends_at_ground_state(buf))
+            {
+                crate::statusbar::redraw();
+            }
             self.pending_redraw = true;
         }
         if self.resize_redraw_key.is_some()
@@ -813,12 +821,13 @@ fn io_loop(
             match nix::unistd::read(stdin_fd, &mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let input = crate::terminal_prompt::intercept(&buf[..n]);
                     if terminal_passthrough
-                        || state.appearance.can_forward_input_raw(&buf[..n])
+                        || state.appearance.can_forward_input_raw(&input)
                     {
-                        write_all_raw(master_raw, &buf[..n]);
+                        write_all_raw(master_raw, &input);
                     } else {
-                        let input = state.appearance.host_input(&buf[..n]);
+                        let input = state.appearance.host_input(&input);
                         write_all_raw(master_raw, &input);
                     }
                 }

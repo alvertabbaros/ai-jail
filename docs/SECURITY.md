@@ -106,6 +106,13 @@ notification behind that the desktop never expires; the timeout passed to the
 helper also outlives ai-jail's own deadline so the daemon cannot answer for it. The helper is accepted only
 from a fixed system directory with trusted ownership and permissions.
 
+Over SSH with the status bar active, the approval is asked in the status bar
+and answered by a chord read from the real terminal before the agent's input,
+with the same deadline and the same fail-closed outcome. The program shares
+that terminal and can write over the row, so ai-jail redraws the question after
+the program's output; with `--terminal-passthrough` the row is no more
+trustworthy than the rest of the screen.
+
 Read-only for the five legacy credential flags above protects the file from
 modification, not the credential from use: anything in the sandbox can act as
 you on that service for as long as the credential is valid. That is why each

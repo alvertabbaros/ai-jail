@@ -389,7 +389,7 @@ pub fn teardown() {
     crate::session_label::reset();
 }
 
-/// Redraw on resize. Async-signal-safe.
+/// Redraw the overlay. IO loop only: it locks the pending host question.
 pub fn redraw() {
     if !ACTIVE.load(Ordering::SeqCst) {
         return;
@@ -635,24 +635,25 @@ fn format_statusbar_row(rows: u16, cols: u16, buf: &mut [u8]) -> usize {
     // 6. Reset attributes
     put!(b"\x1b[0m");
 
-    // Restore child terminal state without touching the terminal's
-    // save/restore cursor slot, which many TUIs also use.
-    let cursor_len = CURSOR_STATE_LEN.load(Ordering::SeqCst);
-    if cursor_len > 0 {
-        let cursor_state = unsafe { &CURSOR_STATE_BUF[..cursor_len] };
-        put!(cursor_state);
-    }
-    let attr_len = ATTR_STATE_LEN.load(Ordering::SeqCst);
-    if attr_len > 0 {
-        let attr_state = unsafe { &ATTR_STATE_BUF[..attr_len] };
-        put!(attr_state);
-    }
+    let [cursor_state, attr_state] = stored_terminal_state();
+    put!(cursor_state);
+    put!(attr_state);
 
     pos
 }
 
+/// Sequences that restore the child's cursor and attributes after an
+/// overlay, without touching the terminal's save/restore cursor slot,
+/// which many TUIs also use.
+fn stored_terminal_state() -> [&'static [u8]; 2] {
+    let cursor_len = CURSOR_STATE_LEN.load(Ordering::SeqCst);
+    let attr_len = ATTR_STATE_LEN.load(Ordering::SeqCst);
+    unsafe { [&CURSOR_STATE_BUF[..cursor_len], &ATTR_STATE_BUF[..attr_len]] }
+}
+
 /// Render the session label above the host/path row when applicable, then
-/// render the existing status bar. Async-signal-safe.
+/// render the existing status bar, or the host question waiting for an
+/// answer in its place.
 fn draw(rows: u16, cols: u16) {
     let mut buf = [0u8; 8192];
     let mut pos = 0;
@@ -663,6 +664,16 @@ fn draw(rows: u16, cols: u16) {
             style_sgr(),
             &mut buf[pos..],
         );
+    }
+    let usable_cols = cols.saturating_sub(1) as usize;
+    if let Some(line) = crate::terminal_prompt::bar_line(usable_cols) {
+        raw_write(&buf[..pos]);
+        // Black on yellow: no status bar style looks like this.
+        let row =
+            format!("\x1b[{rows};1H\x1b[0m\x1b[2K\x1b[1;30;43m{line}\x1b[0m");
+        raw_write(row.as_bytes());
+        stored_terminal_state().into_iter().for_each(raw_write);
+        return;
     }
     pos += format_statusbar_row(rows, cols, &mut buf[pos..]);
     raw_write(&buf[..pos]);
@@ -728,6 +739,8 @@ mod tests {
 
     #[test]
     fn request_redraw_sets_dirty() {
+        // Host questions request redraws too; keep them out meanwhile.
+        let _turn = crate::terminal_prompt::TURN.lock();
         DIRTY.store(false, Ordering::SeqCst);
         request_redraw();
         assert!(take_requests());
