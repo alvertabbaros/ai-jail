@@ -71,11 +71,13 @@ pub(crate) struct ProxyConfig {
     /// Allowed CONNECT targets. An entry `example.com` matches
     /// `example.com` and any subdomain of it; IP-literal entries match
     /// only themselves. Matching is case-insensitive and trailing-dot
-    /// normalized (see [`allowlist_matches`]).
+    /// normalized (see [`allowlist_matches`]). An entry opens ports 443
+    /// and 80 unless it names one (`github.com:22`, `[::1]:8443`), see
+    /// [`allowlist_permits`].
     pub allowlist: Vec<String>,
-    /// Trusted hosts allowed to resolve to private/CGNAT addresses. These
-    /// entries are also present in `allowlist`; this second list only grants
-    /// the narrow address-range exception.
+    /// Trusted endpoints allowed to resolve to private/CGNAT addresses.
+    /// These entries are also present in `allowlist`. The address-range
+    /// exception applies to the ports permitted by each entry.
     pub allow_private_hosts: Vec<String>,
     /// Maximum simultaneous connections; excess is refused with 503.
     pub max_connections: usize,
@@ -88,6 +90,12 @@ pub(crate) struct ProxyConfig {
     /// tests can CONNECT to loopback fixture servers. Must never become
     /// settable from config or CLI in later phases.
     pub danger_allow_private: bool,
+    /// Test-only escape hatch, the sibling of `danger_allow_private`: a
+    /// listed host is reachable on any port, because the loopback fixture
+    /// servers tests dial listen on ports the kernel picks. Same rule:
+    /// never config- or CLI-exposable. The port policy's own tests run
+    /// with it off.
+    pub danger_any_port: bool,
     /// Shared audit-log handle (phase 5): when the launch audit log is
     /// on, each CONNECT appends a verdict record. The file is
     /// supervisor-side; the sandbox never sees it.
@@ -134,6 +142,7 @@ impl ProxyConfig {
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(10),
             danger_allow_private: false,
+            danger_any_port: false,
             audit: None,
             secrets: Vec::new(),
             danger_extra_roots: Vec::new(),
@@ -245,6 +254,7 @@ impl HostPrompt for NotifySendPrompt {
             .arg("--wait")
             .arg("--action=allow=Allow")
             .arg("--action=deny=Deny")
+            .arg("--")
             .arg(summary)
             .arg(body)
             .stdin(Stdio::null())
@@ -897,13 +907,28 @@ fn handle_conn<S: ClientStream>(
     // bytes.
     conn.record.target(&host, port);
 
-    let allowlisted = allowlist_matches(&shared.config.allowlist, &host);
-    let prompting = !allowlisted
+    let host_listed = allowlist_matches(&shared.config.allowlist, &host);
+    let allowlisted = if shared.config.danger_any_port {
+        host_listed
+    } else {
+        allowlist_permits(&shared.config.allowlist, &host, port)
+    };
+    // The prompt answers for a host, so it only ever opens the default
+    // ports: a listed host on an unlisted port is refused, never asked,
+    // and an approved host does not gain its SSH port.
+    let prompting = !host_listed
         && shared.config.prompt.is_some()
-        && promptable_host(&host);
+        && promptable_host(&host)
+        && (shared.config.danger_any_port
+            || DEFAULT_ALLOWED_PORTS.contains(&port));
     if !allowlisted && !prompting {
-        audit_verdict(&shared, &host, port, "deny", "not-in-allowlist");
-        conn.record.verdict(Verdict::Deny, "not-in-allowlist");
+        let reason = if host_listed {
+            "port-not-allowed"
+        } else {
+            "not-in-allowlist"
+        };
+        audit_verdict(&shared, &host, port, "deny", reason);
+        conn.record.verdict(Verdict::Deny, reason);
         reject(&mut client, &Reject::ForbiddenHost);
         return;
     }
@@ -1016,8 +1041,9 @@ fn prompt_verdict(
     let prompt = shared.config.prompt.as_ref()?;
     let mut internal: Vec<IpAddr> = Vec::new();
     let mut offerable = false;
-    for ip in addrs.iter().map(SocketAddr::ip) {
-        if address_is_allowed(host, &ip, &shared.config) {
+    for addr in addrs {
+        let ip = addr.ip();
+        if address_is_allowed(host, addr, &shared.config) {
             offerable = true;
         } else if is_internal_class(&ip) {
             offerable = true;
@@ -1080,7 +1106,10 @@ fn prompt_verdict(
 /// notification misleading.
 fn promptable_host(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok()
-        || (host.len() <= 253
+        || (!host.is_empty()
+            && host.len() <= 253
+            && !host.starts_with('-')
+            && !host.ends_with('-')
             && host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)))
@@ -1203,43 +1232,145 @@ fn normalize_host(host: &str) -> String {
     host.trim_end_matches('.').to_lowercase()
 }
 
+/// Ports an allowlist entry that names none opens: HTTPS, and HTTP for
+/// the absolute-form requests the proxy terminates. Any other port has to
+/// be named (`github.com:22`): allowing a host for its web API used to
+/// open every service it runs, SSH included, and nothing said so.
+pub(crate) const DEFAULT_ALLOWED_PORTS: [u16; 2] = [443, 80];
+
+/// An allowlist entry split into its host and the port it names, if any.
+/// `host:port` and `[v6]:port` name a port; a bare host or an IP literal
+/// names none -- an IPv6 literal's colons are never read as a port, so a
+/// port on one needs the brackets. Port 0, an empty host, a non-numeric
+/// port and an unbracketed `v6:port` are refused rather than guessed at.
+pub(crate) fn split_allow_entry(
+    entry: &str,
+) -> Result<(&str, Option<u16>), String> {
+    let refuse =
+        |why: &str| Err(format!("invalid allowlist entry {entry:?}: {why}"));
+    let parse_port = |text: &str| match text.parse::<u16>() {
+        Ok(0) | Err(_) => None,
+        Ok(port) => Some(port),
+    };
+    if let Some(rest) = entry.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return refuse("unclosed '['");
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return refuse("brackets hold an IPv6 address only");
+        }
+        return match after {
+            "" => Ok((host, None)),
+            _ => match after.strip_prefix(':').and_then(parse_port) {
+                Some(port) => Ok((host, Some(port))),
+                None => refuse("the port must be 1-65535"),
+            },
+        };
+    }
+    if entry.parse::<IpAddr>().is_ok() {
+        return Ok((entry, None));
+    }
+    match entry.rsplit_once(':') {
+        None if entry.is_empty() => refuse("empty host"),
+        None => Ok((entry, None)),
+        Some(("", _)) => refuse("empty host"),
+        Some((host, _)) if host.contains(':') => {
+            refuse("an IPv6 address with a port needs brackets: [addr]:port")
+        }
+        Some((host, port)) => match parse_port(port) {
+            Some(port) => Ok((host, Some(port))),
+            None => refuse("the port must be 1-65535"),
+        },
+    }
+}
+
+/// Whether `host` is `entry_host` or one of its subdomains. IP literals
+/// match only themselves. Case-insensitive, trailing-dot normalized.
+fn host_matches_entry(entry_host: &str, host: &str) -> bool {
+    let host = normalize_host(host);
+    let entry = normalize_host(entry_host);
+    if let Ok(entry_ip) = entry.parse::<IpAddr>() {
+        return host.parse::<IpAddr>().is_ok_and(|ip| ip == entry_ip);
+    }
+    if host == entry {
+        return true;
+    }
+    host.len() > entry.len()
+        && host.ends_with(&entry)
+        && host.as_bytes()[host.len() - entry.len() - 1] == b'.'
+}
+
 /// Allowlist semantics: an entry `example.com` matches `example.com`
 /// itself and any subdomain (`api.example.com`), so `notexample.com`
 /// and `example.com.evil.com` never match it. Entries that are IP
 /// literals match only that exact IP -- no suffix rule for addresses.
 /// Matching is case-insensitive and trailing-dot normalized on both
-/// sides.
+/// sides. This answers for the host alone, whatever port an entry names;
+/// a connection is decided by [`allowlist_permits`]. An entry
+/// [`split_allow_entry`] refuses matches nothing (launch refuses it
+/// first, see [`validate_allowlist`]).
 pub(crate) fn allowlist_matches(allowlist: &[String], host: &str) -> bool {
-    let host = normalize_host(host);
     allowlist.iter().any(|entry| {
-        let entry = normalize_host(entry);
-        if let Ok(entry_ip) = entry.parse::<IpAddr>() {
-            return host.parse::<IpAddr>().is_ok_and(|ip| ip == entry_ip);
-        }
-        if host == entry {
-            return true;
-        }
-        host.len() > entry.len()
-            && host.ends_with(&entry)
-            && host.as_bytes()[host.len() - entry.len() - 1] == b'.'
+        split_allow_entry(entry)
+            .is_ok_and(|(entry_host, _)| host_matches_entry(entry_host, host))
     })
+}
+
+/// Whether the allowlist lets a connection reach `host:port`: an entry
+/// matches the host (as in [`allowlist_matches`]) and either names this
+/// port or names none and the port is one of [`DEFAULT_ALLOWED_PORTS`].
+pub(crate) fn allowlist_permits(
+    allowlist: &[String],
+    host: &str,
+    port: u16,
+) -> bool {
+    allowlist
+        .iter()
+        .any(|entry| match split_allow_entry(entry) {
+            Ok((entry_host, entry_port)) => {
+                host_matches_entry(entry_host, host)
+                    && match entry_port {
+                        Some(named) => named == port,
+                        None => DEFAULT_ALLOWED_PORTS.contains(&port),
+                    }
+            }
+            Err(_) => false,
+        })
+}
+
+/// Refuse a launch whose allowlist holds an entry [`split_allow_entry`]
+/// cannot read, so a typo such as `github.com:2a` fails loudly instead
+/// of silently matching nothing.
+pub(crate) fn validate_allowlist(allowlist: &[String]) -> Result<(), String> {
+    allowlist
+        .iter()
+        .try_for_each(|entry| split_allow_entry(entry).map(|_| ()))
 }
 
 /// SSRF guard: the refused class of an address, or None if dialable.
 /// The class names a range, never the specific address, so it is safe
 /// to surface and to log.
-fn denied_class(ip: &IpAddr) -> Option<&'static str> {
+pub(crate) fn denied_class(ip: &IpAddr) -> Option<&'static str> {
     match ip {
         IpAddr::V4(v4) => denied_class_v4(v4),
         IpAddr::V6(v6) => {
-            // IPv4-mapped IPv6 answers inherit the v4 rules.
+            // IPv4-mapped and RFC 6052 Well-Known Prefix NAT64 answers
+            // inherit the v4 rules.
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return denied_class_v4(&mapped);
+            }
+            if let Some(embedded) = nat64_embedded_ipv4(v6) {
+                return denied_class_v4(&embedded);
+            }
+            if is_local_use_nat64(v6) {
+                return Some("NAT64 local-use address");
             }
             if v6.is_unspecified() {
                 Some("unspecified address")
             } else if v6.is_loopback() {
                 Some("loopback address")
+            } else if is_metadata_v6(v6) {
+                Some("cloud metadata address")
             } else if v6.is_multicast() {
                 Some("multicast address")
             } else if v6.is_unicast_link_local() {
@@ -1262,9 +1393,10 @@ fn denied_class_v4(ip: &Ipv4Addr) -> Option<&'static str> {
         Some("unspecified address")
     } else if ip.is_loopback() {
         Some("loopback address")
-    } else if *ip == Ipv4Addr::new(169, 254, 169, 254) {
-        // Cloud instance metadata; also inside link-local, but worth
-        // its own class name.
+    } else if is_metadata_v4(ip) {
+        // Must precede link-local, private, and CGNAT checks so provider
+        // metadata endpoints inside 100.64.0.0/10 or public space are never
+        // classified as grantable internal ranges.
         Some("cloud metadata address")
     } else if ip.is_link_local() {
         Some("link-local address")
@@ -1274,9 +1406,60 @@ fn denied_class_v4(ip: &Ipv4Addr) -> Option<&'static str> {
         Some("multicast address")
     } else if ip.octets()[0] == 100 && (ip.octets()[1] & 0xC0) == 64 {
         Some("carrier-grade NAT address range")
+    } else if matches!(ip.octets(), [192, 0, 0, 170 | 171]) {
+        Some("IETF protocol assignment")
     } else {
         None
     }
+}
+
+fn is_metadata_v4(ip: &Ipv4Addr) -> bool {
+    matches!(
+        ip.octets(),
+        // Standard link-local IMDS (AWS, GCP, Azure, OCI, DigitalOcean, OpenStack, etc.)
+        [169, 254, 169, 254]
+            // AWS ECS task metadata and EKS Pod Identity Agent (IPv4)
+            | [169, 254, 170, 2 | 23]
+            // Scaleway instance metadata (IPv4)
+            | [169, 254, 42, 42]
+            // Alibaba Cloud ECS metadata (inside 100.64.0.0/10 CGNAT)
+            | [100, 100, 100, 200]
+            // Azure WireServer / HostGAPlugin (public IPv4 range)
+            | [168, 63, 129, 16]
+            // Oracle Cloud Classic / OpenStack metadata (192.0.0.0/24)
+            | [192, 0, 0, 192]
+    )
+}
+
+fn is_metadata_v6(ip: &Ipv6Addr) -> bool {
+    matches!(
+        ip.segments(),
+        // AWS EC2 IMDSv2 (fd00:ec2::254) and EKS Pod Identity Agent (fd00:ec2::23)
+        [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254 | 0x0023]
+            // Google Cloud Compute Engine metadata (fd20:ce::254)
+            | [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254]
+            // Oracle Cloud / OpenStack metadata (fd00:c1::a9fe:a9fe)
+            | [0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe]
+            // Akamai / Linode metadata (fd00:a9fe:a9fe::1)
+            | [0xfd00, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 0x0001]
+            // Scaleway metadata (fd00:42::42)
+            | [0xfd00, 0x0042, 0, 0, 0, 0, 0, 0x0042]
+            // Link-local IPv6 metadata (fe80::a9fe:a9fe)
+            | [0xfe80, 0, 0, 0, 0, 0, 0xa9fe, 0xa9fe]
+    )
+}
+
+fn nat64_embedded_ipv4(ip: &Ipv6Addr) -> Option<Ipv4Addr> {
+    match ip.segments() {
+        [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] => {
+            Some(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)))
+        }
+        _ => None,
+    }
+}
+
+fn is_local_use_nat64(ip: &Ipv6Addr) -> bool {
+    matches!(ip.segments(), [0x0064, 0xff9b, 0x0001, ..])
 }
 
 /// DNS pinning: resolve once, filter the answer set through the SSRF
@@ -1311,7 +1494,7 @@ fn dial_resolved(
 ) -> Result<TcpStream, Reject> {
     let mut any_dialable = false;
     for addr in addrs {
-        if !dialable(host, &addr.ip(), config, internal_ok) {
+        if !dialable(host, addr, config, internal_ok) {
             // The caller records one deny verdict for the request; the
             // per-answer class detail stays internal to this filter.
             continue;
@@ -1334,30 +1517,35 @@ fn dial_resolved(
 
 fn dialable(
     host: &str,
-    ip: &IpAddr,
+    addr: &SocketAddr,
     config: &ProxyConfig,
     internal_ok: bool,
 ) -> bool {
-    address_is_allowed(host, ip, config)
-        || (internal_ok && is_internal_class(ip))
+    address_is_allowed(host, addr, config)
+        || (internal_ok && is_internal_class(&addr.ip()))
 }
 
 /// Private and carrier-grade NAT ranges: the only classes a trusted grant
 /// (`allow_private_hosts` or an approved prompt) may open. Loopback,
 /// link-local, metadata, multicast, and unspecified never qualify.
-fn is_internal_class(ip: &IpAddr) -> bool {
+pub(crate) fn is_internal_class(ip: &IpAddr) -> bool {
     matches!(
         denied_class(ip),
         Some("private address range" | "carrier-grade NAT address range")
     )
 }
 
-fn address_is_allowed(host: &str, ip: &IpAddr, config: &ProxyConfig) -> bool {
-    if denied_class(ip).is_none() || config.danger_allow_private {
+fn address_is_allowed(
+    host: &str,
+    addr: &SocketAddr,
+    config: &ProxyConfig,
+) -> bool {
+    let ip = addr.ip();
+    if denied_class(&ip).is_none() || config.danger_allow_private {
         return true;
     }
-    is_internal_class(ip)
-        && allowlist_matches(&config.allow_private_hosts, host)
+    is_internal_class(&ip)
+        && allowlist_permits(&config.allow_private_hosts, host, addr.port())
 }
 
 /// Parse an absolute-form request line (`METHOD http://host[:port]/...
@@ -1491,8 +1679,12 @@ fn handle_http_termination<S: ClientStream>(
         .secrets
         .iter()
         .find(|b| b.host.eq_ignore_ascii_case(&host));
-    if !allowlist_matches(&shared.config.allowlist, &host) || binding.is_none()
-    {
+    let permitted = if shared.config.danger_any_port {
+        allowlist_matches(&shared.config.allowlist, &host)
+    } else {
+        allowlist_permits(&shared.config.allowlist, &host, port)
+    };
+    if !permitted || binding.is_none() {
         reject(&mut client, &Reject::MethodNotAllowed);
         return;
     }
@@ -2255,6 +2447,84 @@ mod tests {
     }
 
     #[test]
+    fn allow_entry_names_a_port_or_none() {
+        assert_eq!(split_allow_entry("github.com"), Ok(("github.com", None)));
+        assert_eq!(
+            split_allow_entry("github.com:22"),
+            Ok(("github.com", Some(22)))
+        );
+        assert_eq!(
+            split_allow_entry("93.184.216.34:8443"),
+            Ok(("93.184.216.34", Some(8443)))
+        );
+        // An IPv6 literal's colons are never a port; a port needs brackets.
+        assert_eq!(
+            split_allow_entry("2606:4700:4700::1111"),
+            Ok(("2606:4700:4700::1111", None))
+        );
+        assert_eq!(split_allow_entry("[::1]"), Ok(("::1", None)));
+        assert_eq!(split_allow_entry("[::1]:22"), Ok(("::1", Some(22))));
+    }
+
+    #[test]
+    fn allow_entry_refuses_what_it_cannot_read() {
+        for bad in [
+            "",
+            ":22",
+            "github.com:",
+            "github.com:0",
+            "github.com:65536",
+            "github.com:2a",
+            "[::1",
+            "[::1]22",
+            "[::1]:",
+            "[github.com]:22",
+            "fe80::1:x:22",
+        ] {
+            assert!(split_allow_entry(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(
+            validate_allowlist(&entries(&["github.com", "github.com:22"]))
+                .is_ok()
+        );
+        let err =
+            validate_allowlist(&entries(&["github.com", "github.com:2a"]))
+                .unwrap_err();
+        assert!(err.contains("github.com:2a"), "{err}");
+    }
+
+    #[test]
+    fn a_bare_entry_opens_only_the_default_ports() {
+        let allowlist = entries(&["github.com"]);
+        assert!(allowlist_permits(&allowlist, "github.com", 443));
+        assert!(allowlist_permits(&allowlist, "api.github.com", 80));
+        // Before ports were explicit this was open, and nothing said so.
+        assert!(!allowlist_permits(&allowlist, "github.com", 22));
+        assert!(!allowlist_permits(&allowlist, "github.com", 8443));
+        // The host still counts as listed, for the callers that ask that.
+        assert!(allowlist_matches(&allowlist, "github.com"));
+    }
+
+    #[test]
+    fn a_named_port_opens_that_port_alone() {
+        let allowlist = entries(&["github.com:22"]);
+        assert!(allowlist_permits(&allowlist, "github.com", 22));
+        assert!(allowlist_permits(&allowlist, "ssh.github.com", 22));
+        assert!(!allowlist_permits(&allowlist, "github.com", 443));
+        assert!(!allowlist_permits(&allowlist, "notgithub.com", 22));
+        let both = entries(&["github.com", "github.com:22"]);
+        assert!(allowlist_permits(&both, "github.com", 443));
+        assert!(allowlist_permits(&both, "github.com", 22));
+        let v6 = entries(&["[2606:4700:4700::1111]:853"]);
+        assert!(allowlist_permits(&v6, "2606:4700:4700::1111", 853));
+        assert!(!allowlist_permits(&v6, "2606:4700:4700::1111", 443));
+        // An unreadable entry matches nothing at all.
+        let broken = entries(&["github.com:2a"]);
+        assert!(!allowlist_matches(&broken, "github.com"));
+        assert!(!allowlist_permits(&broken, "github.com", 443));
+    }
+
+    #[test]
     fn allowlist_case_and_trailing_dot_normalized() {
         let allowlist = entries(&["Example.COM."]);
         assert!(allowlist_matches(&allowlist, "example.com"));
@@ -2324,9 +2594,30 @@ mod tests {
 
         for addr in ["10.1.2.3", "192.168.1.4", "100.64.1.2", "fd00::1"] {
             let ip: IpAddr = addr.parse().unwrap();
-            assert!(address_is_allowed("gitlab.example.com", &ip, &config));
-            assert!(address_is_allowed("ci.gitlab.example.com", &ip, &config));
-            assert!(!address_is_allowed("other.example.com", &ip, &config));
+            for port in DEFAULT_ALLOWED_PORTS {
+                let endpoint = SocketAddr::from((ip, port));
+                assert!(address_is_allowed(
+                    "gitlab.example.com",
+                    &endpoint,
+                    &config
+                ));
+                assert!(address_is_allowed(
+                    "ci.gitlab.example.com",
+                    &endpoint,
+                    &config
+                ));
+                assert!(!address_is_allowed(
+                    "other.example.com",
+                    &endpoint,
+                    &config
+                ));
+            }
+            let custom_port = SocketAddr::from((ip, 8000));
+            assert!(!address_is_allowed(
+                "gitlab.example.com",
+                &custom_port,
+                &config
+            ));
         }
         for addr in [
             "0.0.0.0",
@@ -2339,13 +2630,42 @@ mod tests {
             "ff02::1",
         ] {
             let ip: IpAddr = addr.parse().unwrap();
-            assert!(!address_is_allowed("gitlab.example.com", &ip, &config));
+            let endpoint = SocketAddr::from((ip, 443));
+            assert!(!address_is_allowed(
+                "gitlab.example.com",
+                &endpoint,
+                &config
+            ));
         }
         assert!(address_is_allowed(
             "gitlab.example.com",
-            &"93.184.216.34".parse().unwrap(),
+            &"93.184.216.34:443".parse().unwrap(),
             &config
         ));
+    }
+
+    #[test]
+    fn private_host_grant_uses_the_explicit_port() {
+        let mut config = ProxyConfig::new(entries(&[
+            "llm.example.test:8000",
+            "llm.example.test",
+        ]));
+        config.allow_private_hosts = entries(&["llm.example.test:8000"]);
+        for (endpoint, permitted) in [
+            ("100.64.0.1:8000", true),
+            ("[fd00::1]:8000", true),
+            ("100.64.0.1:443", false),
+            ("127.0.0.1:8000", false),
+        ] {
+            assert_eq!(
+                address_is_allowed(
+                    "llm.example.test",
+                    &endpoint.parse().unwrap(),
+                    &config
+                ),
+                permitted
+            );
+        }
     }
 
     #[test]
@@ -2495,6 +2815,7 @@ mod tests {
         // Tests CONNECT to loopback fixture servers, which the real
         // SSRF guard would refuse; this knob is test-only.
         config.danger_allow_private = true;
+        config.danger_any_port = true;
         config
     }
 
@@ -2694,7 +3015,22 @@ mod tests {
     #[test]
     fn e2e_prompt_never_offers_loopback_or_metadata() {
         let (proxy, prompt) = guarded_prompted_proxy(PromptAnswer::Allow);
-        for target in ["127.0.0.1:80", "169.254.169.254:80", "[::1]:80"] {
+        for target in [
+            "127.0.0.1:80",
+            "169.254.169.254:80",
+            "100.100.100.200:80",
+            "168.63.129.16:80",
+            "192.0.0.192:80",
+            "[::1]:80",
+            "[fd00:ec2::254]:80",
+            "[fd00:ec2::23]:80",
+            "[fd20:ce::254]:80",
+            "[fd00:c1::a9fe:a9fe]:80",
+            "[fd00:a9fe:a9fe::1]:80",
+            "[fd00:42::42]:80",
+            "[64:ff9b::169.254.169.254]:80",
+            "[64:ff9b::100.100.100.200]:80",
+        ] {
             let stream =
                 connect_and_send(proxy.port(), &connect_request(target));
             assert_eq!(
@@ -2704,6 +3040,88 @@ mod tests {
             );
         }
         assert_eq!(prompt.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn non_link_local_cloud_metadata_stays_blocked_under_public_and_private_grants()
+     {
+        let mut config = ProxyConfig::new(vec!["corp.example".into()]);
+        config.allow_private_hosts = vec!["corp.example".into()];
+
+        for allowed_control in [
+            "10.1.2.3",
+            "100.100.100.201",
+            "203.0.113.5",
+            "fd00:ec2::1",
+            "fd20:ce::1",
+            "64:ff9b::203.0.113.5",
+            "64:ff9b::10.1.2.3",
+        ] {
+            let ip: IpAddr = allowed_control.parse().unwrap();
+            assert!(
+                dialable(
+                    "sub.corp.example",
+                    &SocketAddr::from((ip, 80)),
+                    &config,
+                    true
+                ),
+                "control {allowed_control} should remain dialable under private grant"
+            );
+        }
+        // Without a private grant, NAT64-wrapped RFC 1918 is denied while
+        // NAT64-wrapped public IPv4 remains allowed.
+        let public_only = ProxyConfig::new(vec!["corp.example".into()]);
+        assert!(dialable(
+            "sub.corp.example",
+            &SocketAddr::from((
+                "64:ff9b::203.0.113.5".parse::<IpAddr>().unwrap(),
+                443
+            )),
+            &public_only,
+            false
+        ));
+        assert!(!dialable(
+            "sub.corp.example",
+            &SocketAddr::from((
+                "64:ff9b::10.1.2.3".parse::<IpAddr>().unwrap(),
+                443
+            )),
+            &public_only,
+            false
+        ));
+
+        for metadata_or_translation in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.170.23",
+            "169.254.42.42",
+            "100.100.100.200",
+            "168.63.129.16",
+            "192.0.0.192",
+            "fd00:ec2::254",
+            "fd00:ec2::23",
+            "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+            "fd00:a9fe:a9fe::1",
+            "fd00:42::42",
+            "fe80::a9fe:a9fe",
+            "::ffff:100.100.100.200",
+            "::ffff:168.63.129.16",
+            "::ffff:192.0.0.192",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::100.100.100.200",
+            "64:ff9b::168.63.129.16",
+            "64:ff9b::192.0.0.192",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+        ] {
+            let ip: IpAddr = metadata_or_translation.parse().unwrap();
+            let endpoint = SocketAddr::from((ip, 80));
+            assert!(
+                !dialable("sub.corp.example", &endpoint, &config, true),
+                "{metadata_or_translation} must be refused under public, private, and prompt grants"
+            );
+        }
     }
 
     #[test]
@@ -2727,16 +3145,33 @@ mod tests {
         let cgnat: IpAddr = "100.64.0.1".parse().unwrap();
         let public: IpAddr = "203.0.113.5".parse().unwrap();
         for ip in [private, cgnat, public] {
-            assert!(dialable("h.test", &ip, &config, true), "{ip}");
+            let endpoint = SocketAddr::from((ip, 443));
+            assert!(dialable("h.test", &endpoint, &config, true), "{ip}");
         }
-        assert!(!dialable("h.test", &private, &config, false));
-        assert!(!dialable("h.test", &cgnat, &config, false));
-        assert!(dialable("h.test", &public, &config, false));
+        assert!(!dialable(
+            "h.test",
+            &SocketAddr::from((private, 443)),
+            &config,
+            false
+        ));
+        assert!(!dialable(
+            "h.test",
+            &SocketAddr::from((cgnat, 443)),
+            &config,
+            false
+        ));
+        assert!(dialable(
+            "h.test",
+            &SocketAddr::from((public, 443)),
+            &config,
+            false
+        ));
         for never in
             ["127.0.0.1", "169.254.169.254", "::1", "fe80::1", "0.0.0.0"]
         {
             let ip: IpAddr = never.parse().unwrap();
-            assert!(!dialable("h.test", &ip, &config, true), "{never}");
+            let endpoint = SocketAddr::from((ip, 443));
+            assert!(!dialable("h.test", &endpoint, &config, true), "{never}");
         }
     }
 
@@ -2951,6 +3386,73 @@ mod tests {
         // Dismissed or expired: notify-send prints nothing.
         assert_eq!(notify_reply(""), PromptAnswer::NoAnswer);
         assert_eq!(notify_reply("allowed\n"), PromptAnswer::NoAnswer);
+    }
+
+    #[test]
+    fn regression_promptable_host_refuses_empty_and_leading_or_trailing_hyphens()
+     {
+        assert!(promptable_host("api.example.com"));
+        assert!(promptable_host("a-b.example.com"));
+        assert!(promptable_host("1.1.1.1"));
+        assert!(promptable_host("2606:4700:4700::1111"));
+
+        assert!(!promptable_host(""));
+        assert!(!promptable_host("-a"));
+        assert!(!promptable_host("--help"));
+        assert!(!promptable_host("-evil.example.com"));
+        assert!(!promptable_host("evil.example.com-"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regression_notify_send_prompt_terminates_options_before_positional_text()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-notify-endopts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let args_log = root.join("args.log");
+        let script = root.join("notify-send");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done > '{}'\nprintf 'deny\\n'\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &script,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        let prompt = NotifySendPrompt {
+            program: script,
+            label: "claude".into(),
+            timeout: Duration::from_secs(2),
+        };
+        let answer = prompt.ask("-option-like.test", 443, &[]);
+        assert_eq!(answer, PromptAnswer::Deny);
+
+        let args: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let sep = args.iter().position(|a| a == "--").expect(
+            "notify-send invocation must pass -- before positional args",
+        );
+        assert_eq!(
+            args.len() - sep,
+            3,
+            "exactly summary and body must follow --: {args:?}"
+        );
+        assert!(args[sep + 2].starts_with("-option-like.test:443"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3712,6 +4214,7 @@ mod tests {
         let mut config =
             ProxyConfig::new(allowlist.iter().map(|s| s.to_string()).collect());
         config.danger_allow_private = true;
+        config.danger_any_port = true;
         config
     }
 
@@ -3890,6 +4393,45 @@ mod tests {
         assert_eq!(got[0]["bytes_down"], 5);
         let t = h.stats.snapshot();
         assert_eq!((t.allowed, t.bytes_up, t.bytes_down), (1, 5, 5));
+    }
+
+    #[test]
+    fn a_listed_host_on_an_unlisted_port_is_refused() {
+        // The port policy itself: no danger_any_port here.
+        let echo = echo_server();
+        let mut config = ProxyConfig::new(entries(&["127.0.0.1"]));
+        config.danger_allow_private = true;
+        let h = harness("port-deny", config);
+        let s = send(
+            h.proxy.port(),
+            format!("CONNECT 127.0.0.1:{echo} HTTP/1.1\r\n\r\n").as_bytes(),
+        );
+        assert!(read_head(&s).contains("403"));
+        let got = wait_lines(&h.path, 1);
+        assert_eq!(got[0]["verdict"], "deny");
+        assert_eq!(got[0]["reason"], "port-not-allowed");
+        assert_eq!(got[0]["port"], echo);
+    }
+
+    #[test]
+    fn a_named_port_is_reachable() {
+        let echo = echo_server();
+        let mut config = ProxyConfig::new(vec![format!("127.0.0.1:{echo}")]);
+        config.danger_allow_private = true;
+        let h = harness("port-allow", config);
+        let s = send(
+            h.proxy.port(),
+            format!("CONNECT 127.0.0.1:{echo} HTTP/1.1\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(read_head(&s), REPLY_OK);
+        (&s).write_all(b"hello").unwrap();
+        let mut buf = [0_u8; 5];
+        (&mut &s).read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+        drop(s);
+        let got = wait_lines(&h.path, 1);
+        assert_eq!(got[0]["verdict"], "allow");
+        assert_eq!(got[0]["reason"], "in-allowlist");
     }
 
     #[test]

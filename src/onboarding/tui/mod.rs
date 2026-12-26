@@ -24,9 +24,11 @@ use std::sync::Arc;
 
 pub(super) struct RunOptions<'a> {
     pub policy_root: Option<&'a Path>,
+    pub named_profile: Option<&'a str>,
     pub configure_only: bool,
     pub recommended_baseline: bool,
     pub profile_path: &'a Path,
+    pub external_network_conflicts: Vec<String>,
 }
 
 pub(super) fn run_app<F>(
@@ -58,7 +60,11 @@ where
     app.set_recommended_baseline(options.recommended_baseline);
     app.set_project_path(&project_path);
     app.set_profile_path(options.profile_path);
+    app.set_external_network_conflicts(options.external_network_conflicts);
     app.policy_root = options.policy_root.map(safe_path).transpose()?;
+    app.named_profile = options
+        .named_profile
+        .map(crate::output::escape_control_bytes);
     let mut session =
         TerminalSession::new().map_err(|error| error.to_string())?;
 

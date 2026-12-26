@@ -55,6 +55,7 @@ pub(crate) struct AdditionalSelection {
     pub explicit: bool,
     pub share_host_home: bool,
     pub lockdown: bool,
+    pub protect_git_metadata: bool,
     pub systemd_user: bool,
     pub gpu: bool,
     pub tailscale: bool,
@@ -85,6 +86,7 @@ impl AdditionalSelection {
     pub(crate) fn any_enabled(&self) -> bool {
         self.share_host_home
             || self.lockdown
+            || self.protect_git_metadata
             || self.systemd_user
             || self.gpu
             || self.tailscale
@@ -111,11 +113,48 @@ impl AdditionalSelection {
             || self.audit_log
     }
 
+    fn has_saved_choices(config: &Config) -> bool {
+        config.private_home.is_some()
+            || config.lockdown.is_some()
+            || config.protect_git_metadata.is_some()
+            || config.systemd_user.is_some()
+            || config.no_gpu.is_some()
+            || config.tailscale.is_some()
+            || config.no_display.is_some()
+            || config.audio.is_some()
+            || config.kvm.is_some()
+            || config.x11.is_some()
+            || config.host_shm.is_some()
+            || config.terminal_passthrough.is_some()
+            || config.terminal_appearance.is_some()
+            || config.aws.is_some()
+            || config.kube.is_some()
+            || config.gcloud.is_some()
+            || config.docker_config.is_some()
+            || config.macos_host_ipc.is_some()
+            || config.macos_chromium.is_some()
+            || config.macos_trustd.is_some()
+            || config.macos_pasteboard.is_some()
+            || config.allow_pty.is_some()
+            || config.allow_loopback_listen.is_some()
+            || config.inherit_env.is_some()
+            || config.no_worktree.is_some()
+            || config.pictures.is_some()
+            || config.audit_log.is_some()
+    }
+
+    fn from_project_grants(config: &Config) -> Self {
+        let mut selection = Self::from_config(config);
+        selection.explicit = Self::has_saved_choices(config);
+        selection
+    }
+
     fn from_config(config: &Config) -> Self {
         Self {
             explicit: true,
             share_host_home: !config.private_home_enabled(),
             lockdown: config.lockdown_enabled(),
+            protect_git_metadata: config.protect_git_metadata_enabled(),
             systemd_user: config.systemd_user_enabled(),
             gpu: config.gpu_enabled(),
             tailscale: config.tailscale_enabled(),
@@ -149,6 +188,11 @@ impl AdditionalSelection {
             // rather than disappear as an unset field.
             config.private_home = Some(!self.share_host_home);
             config.lockdown = Some(self.lockdown);
+            // Only assert `true` from project grants so an unchosen restriction
+            // row in onboarding does not silently disable a global
+            // `protect_git_metadata = true` policy.
+            config.protect_git_metadata =
+                self.protect_git_metadata.then_some(true);
             config.systemd_user = Some(self.systemd_user);
             config.no_gpu = Some(!self.gpu);
             config.tailscale = Some(self.tailscale);
@@ -179,6 +223,7 @@ impl AdditionalSelection {
         // overriding unrelated restrictive global policy.
         config.private_home = self.share_host_home.then_some(false);
         config.lockdown = self.lockdown.then_some(true);
+        config.protect_git_metadata = self.protect_git_metadata.then_some(true);
         config.systemd_user = self.systemd_user.then_some(true);
         config.no_gpu = self.gpu.then_some(false);
         config.tailscale = self.tailscale.then_some(true);
@@ -263,6 +308,8 @@ pub(crate) struct Selection {
     pub requested_hosts: Vec<String>,
     pub requested_private_hosts: Vec<String>,
     pub requested_secrets: std::collections::BTreeMap<String, String>,
+    pub forward_ports: Vec<u16>,
+    pub publish_ports: Vec<u16>,
     pub restricted_ssh: Option<crate::ssh_restricted::Policy>,
     pub additional: AdditionalSelection,
 }
@@ -293,6 +340,8 @@ impl Selection {
             requested_hosts: Vec::new(),
             requested_private_hosts: Vec::new(),
             requested_secrets: std::collections::BTreeMap::new(),
+            forward_ports: config.forward_ports.clone(),
+            publish_ports: config.publish_ports.clone(),
             restricted_ssh: None,
             additional: AdditionalSelection::from_config(config),
         }
@@ -327,8 +376,10 @@ impl Selection {
                 .collect(),
             requested_private_hosts: config.allow_private_hosts.clone(),
             requested_secrets: config.secret_hosts.clone(),
+            forward_ports: config.forward_ports.clone(),
+            publish_ports: config.publish_ports.clone(),
             restricted_ssh: restricted_ssh.cloned(),
-            additional: AdditionalSelection::from_config(config),
+            additional: AdditionalSelection::from_project_grants(config),
         }
     }
 
@@ -364,10 +415,79 @@ impl Selection {
             allow_hosts,
             allow_private_hosts: self.requested_private_hosts.clone(),
             secret_hosts: self.requested_secrets.clone(),
+            forward_ports: self.forward_ports.clone(),
+            publish_ports: self.publish_ports.clone(),
             ..Config::default()
         };
         self.additional.apply_to(&mut grants);
         grants
+    }
+
+    pub(crate) fn project_network_conflicts(&self) -> Vec<String> {
+        let mut items = Vec::new();
+        if !self.requested_hosts.is_empty() {
+            items.push(format!(
+                "allow_hosts ({})",
+                self.requested_hosts
+                    .iter()
+                    .map(|h| escape_control_bytes(h))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.requested_private_hosts.is_empty() {
+            items.push(format!(
+                "allow_private_hosts ({})",
+                self.requested_private_hosts
+                    .iter()
+                    .map(|h| escape_control_bytes(h))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.forward_ports.is_empty() {
+            items.push(format!(
+                "forward_ports ({})",
+                self.forward_ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !self.publish_ports.is_empty() {
+            items.push(format!(
+                "publish_ports ({})",
+                self.publish_ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        items
+    }
+
+    pub(crate) fn clear_project_network_conflicts(&mut self) {
+        self.requested_hosts.clear();
+        self.requested_private_hosts.clear();
+        self.forward_ports.clear();
+        self.publish_ports.clear();
+    }
+
+    pub(crate) fn retained_proxy_conflicts(&self) -> Vec<String> {
+        if self.requested_secrets.is_empty() {
+            return Vec::new();
+        }
+        let keys = self
+            .requested_secrets
+            .keys()
+            .map(|k| escape_control_bytes(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        vec![format!(
+            "project saved secret_hosts ({keys}) require filtered egress"
+        )]
     }
 
     fn profile(&self, harness: &str) -> ProposedProfile {
@@ -568,7 +688,7 @@ fn api_grant(harness: &str, hosts: &[&str], saved: Option<bool>) -> GrantSpec {
     let host_list = hosts.join(", ");
     GrantSpec {
         resource: format!("TCP connections to {host_list} and their subdomains"),
-        access: "Connect to any requested TCP port through the filtered proxy".into(),
+        access: "Connect on TCP ports 443 and 80 through the filtered proxy".into(),
         process: process_label(harness),
         duration: duration(saved),
         scope: "Public addresses for this hostname; private and loopback addresses stay blocked".into(),
@@ -805,7 +925,7 @@ fn dependency_grant(harness: &str, saved: Option<bool>) -> GrantSpec {
             "Jail-owned dependency caches and filtered connections to {}",
             crate::sandbox::TOOLCHAIN_REGISTRY_HOSTS.join(", ")
         ),
-        access: "Read toolchain binaries, write isolated caches, and connect to the named hosts".into(),
+        access: "Read toolchain binaries, write isolated caches, and connect to the named hosts on TCP ports 443 and 80".into(),
         process: process_label(harness),
         duration: format!("{}; jail-owned caches persist across runs", duration(saved)),
         scope: "Jail-owned caches and the listed public hostnames plus their subdomains".into(),
@@ -886,7 +1006,6 @@ fn secret_env_name(name: &str) -> bool {
 fn open_env_entry(entry: &str) -> bool {
     entry != "MISE_NOT_FOUND_AUTO_INSTALL=false"
         && !crate::ssh_restricted::is_runtime_env(entry)
-        && !crate::forge_auth::is_runtime_env(entry)
 }
 
 fn open_grant(kind: &str, harness: &str, saved: Option<bool>) -> GrantSpec {
@@ -894,13 +1013,13 @@ fn open_grant(kind: &str, harness: &str, saved: Option<bool>) -> GrantSpec {
     match kind {
         "ssh" => GrantSpec {
             resource: "~/.ssh and the ambient SSH_AUTH_SOCK".into(),
-            access: "Read every SSH file and request signatures from every loaded agent identity".into(),
+            access: "Read every SSH file and request signatures from every loaded agent identity; on macOS, query local and directory user/group records required by OpenSSH".into(),
             process,
             duration: duration(saved),
-            scope: "Any reachable SSH destination and every identity exposed by the host agent".into(),
+            scope: "Any reachable SSH destination, every identity exposed by the host agent, and macOS OpenDirectory user/group lookup outside lockdown and browser mode".into(),
             limits: "Read-only private key files can still be copied; signatures are not destination-scoped".into(),
             default: "Not shared unless explicitly selected; Mostly open enables it".into(),
-            consequence: "Jailed processes may impersonate the host user to SSH services".into(),
+            consequence: "Jailed processes may impersonate the host user to SSH services and, on macOS, enumerate local or directory user and group records".into(),
             remote: None,
             authority: Some("Every account accepted by an exposed key".into()),
             risk: Risk::Open,
@@ -974,7 +1093,7 @@ fn restricted_ssh_grant(
     let constrained = !policy.destinations.is_empty();
     GrantSpec {
         resource: format!("Fresh SSH agent containing only {fingerprints}"),
-        access: "Request signatures; private key files and the ambient agent stay outside the jail".into(),
+        access: "Request signatures; private key files and the ambient agent stay outside the jail (on macOS, permits local/directory user and group lookup required by OpenSSH)".into(),
         process: process_label(harness),
         duration: format!(
             "Agent lives for this jail; loaded keys expire after {} seconds; {}",
@@ -1085,6 +1204,7 @@ fn plain_header(
     harness: &str,
     project: &Path,
     policy_root: Option<&Path>,
+    named_profile: Option<&str>,
 ) -> Result<String, String> {
     let mut header = format!(
         "\nConfigure {harness} for this project\n\nProject: {}\n",
@@ -1095,6 +1215,12 @@ fn plain_header(
             "Policy:  {} \u{b7} {}\n",
             safe_path(root)?,
             messages::POLICY_SHARED
+        ));
+    }
+    if let Some(profile) = named_profile {
+        header.push_str(&format!(
+            "Profile: {} \u{b7} trusted global layer for this launch (not saved to project)\n",
+            escape_control_bytes(profile)
         ));
     }
     Ok(header)
@@ -1126,7 +1252,11 @@ pub(crate) fn run(
         effective.cli.harnesses.clone()
     };
     let policy_root = shared_policy_root(project, effective.store);
-    eprintln!("{}", plain_header(harness, project, policy_root)?);
+    let named_profile = effective.cli.profile.as_deref();
+    eprintln!(
+        "{}",
+        plain_header(harness, project, policy_root, named_profile)?
+    );
     eprintln!("{}\n", messages::INTRO);
     if std::env::var_os("TERM").is_some_and(|value| value == "dumb") {
         let approved_wrapper_requests = review_wrapper_requests(
@@ -1157,6 +1287,8 @@ pub(crate) fn run(
             recommended_baseline: use_recommended_defaults,
             profile_path: &effective.store.project,
             policy_root,
+            named_profile,
+            external_network_conflicts: external_network_conflicts(&effective),
         },
         |current, approved| {
             prepare_profile(
@@ -1164,6 +1296,121 @@ pub(crate) fn run(
             )
         },
     )
+}
+
+pub(crate) fn external_network_conflicts(
+    effective: &EffectiveContext<'_>,
+) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    let global_label = match effective.cli.profile.as_deref() {
+        Some(name) => {
+            format!("global/profile '{}'", escape_control_bytes(name))
+        }
+        None => "global config".to_string(),
+    };
+    let push_hosts =
+        |out: &mut Vec<String>, src: &str, key: &str, v: &[String]| {
+            if !v.is_empty() {
+                let list = v
+                    .iter()
+                    .map(|h| escape_control_bytes(h))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push(format!("{src}: {key} ({list})"));
+            }
+        };
+    let push_ports =
+        |out: &mut Vec<String>, src: &str, key: &str, v: &[u16]| {
+            if !v.is_empty() {
+                let list =
+                    v.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+                out.push(format!("{src}: {key} ({list})"));
+            }
+        };
+
+    push_hosts(
+        &mut conflicts,
+        &global_label,
+        "allow_hosts",
+        &effective.global.allow_hosts,
+    );
+    push_hosts(
+        &mut conflicts,
+        &global_label,
+        "allow_private_hosts",
+        &effective.global.allow_private_hosts,
+    );
+    push_ports(
+        &mut conflicts,
+        &global_label,
+        "forward_ports",
+        &effective.global.forward_ports,
+    );
+    push_ports(
+        &mut conflicts,
+        &global_label,
+        "publish_ports",
+        &effective.global.publish_ports,
+    );
+    if !effective.global.secret_hosts.is_empty() {
+        let keys = effective
+            .global
+            .secret_hosts
+            .keys()
+            .map(|k| escape_control_bytes(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conflicts.push(format!("{global_label}: secret_hosts ({keys})"));
+    }
+
+    push_hosts(
+        &mut conflicts,
+        "CLI",
+        "--allow-host",
+        &effective.cli.allow_hosts,
+    );
+    push_hosts(
+        &mut conflicts,
+        "CLI",
+        "--allow-private-host",
+        &effective.cli.allow_private_hosts,
+    );
+    push_ports(
+        &mut conflicts,
+        "CLI",
+        "--forward-port",
+        &effective.cli.forward_ports,
+    );
+    push_ports(
+        &mut conflicts,
+        "CLI",
+        "--publish-port",
+        &effective.cli.publish_ports,
+    );
+    if !effective.cli.secrets.is_empty() {
+        let keys = effective
+            .cli
+            .secrets
+            .iter()
+            .map(|(k, _)| escape_control_bytes(k))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conflicts.push(format!("CLI: --secret ({keys})"));
+    }
+    if effective.cli.egress_log.is_some() {
+        conflicts.push("CLI: --egress-log (requires filtered egress)".into());
+    }
+    if effective.cli.network == Some(false) {
+        conflicts.push("CLI: --no-network".into());
+    }
+
+    if effective.constraints.network == Some(false) {
+        conflicts.push("project constraints: network = false".into());
+    }
+    if effective.constraints.lockdown == Some(true) {
+        conflicts.push("project constraints: lockdown = true".into());
+    }
+    conflicts
 }
 
 fn review_wrapper_requests(
@@ -1259,17 +1506,30 @@ impl PreparedWrapperRequest {
     }
 }
 
+pub(crate) fn wrapper_host_entry(
+    request: &crate::integration::RequestApproval,
+) -> String {
+    match request.port {
+        Some(port) if request.value.parse::<std::net::Ipv6Addr>().is_ok() => {
+            format!("[{}]:{port}", request.value)
+        }
+        Some(port) => format!("{}:{port}", request.value),
+        None => request.value.clone(),
+    }
+}
+
 pub(crate) fn revoke_wrapper_request(
     selection: &mut Selection,
     request: &crate::integration::RequestApproval,
 ) {
+    let host_entry = wrapper_host_entry(request);
     match request.kind.as_str() {
         "host" => selection
             .requested_hosts
-            .retain(|value| value != &request.value),
+            .retain(|value| value != &host_entry && value != &request.value),
         "private_host" => selection
             .requested_private_hosts
-            .retain(|value| value != &request.value),
+            .retain(|value| value != &host_entry && value != &request.value),
         "env" => remove_env_name(selection, &request.value),
         "secret" => {
             remove_env_name(selection, &request.value);
@@ -1335,16 +1595,15 @@ pub(crate) fn prepare_wrapper_request(
     match request.kind.as_str() {
         "host" | "private_host" => {
             let private = request.kind == "private_host";
+            let entry = wrapper_host_entry(request);
             let port_note = request.port.map_or_else(
-                || "any requested TCP port".to_string(),
-                |port| format!(
-                    "any requested TCP port; the wrapper requested port {port}, but the saved host grant is not port-limited"
-                ),
+                || "TCP ports 443 and 80".to_string(),
+                |port| format!("TCP port {port} only"),
             );
             Ok(direct(GrantSpec {
                 resource: format!(
                     "TCP connections to {}",
-                    escape_control_bytes(&request.value)
+                    escape_control_bytes(&entry)
                 ),
                 access: if private {
                     "Connect through the filtered proxy, including private address ranges"
@@ -1418,10 +1677,14 @@ pub(crate) fn apply_wrapper_request(
     }
     let request = prepared.approval();
     match request.kind.as_str() {
-        "host" => push_unique(&mut selection.requested_hosts, &request.value),
-        "private_host" => {
-            push_unique(&mut selection.requested_private_hosts, &request.value)
-        }
+        "host" => push_unique(
+            &mut selection.requested_hosts,
+            &wrapper_host_entry(request),
+        ),
+        "private_host" => push_unique(
+            &mut selection.requested_private_hosts,
+            &wrapper_host_entry(request),
+        ),
         "env" => apply_env_name(selection, request.value.clone()),
         "secret" => {
             apply_env_name(selection, request.value.clone());
@@ -2464,6 +2727,28 @@ pub(crate) fn render_effective_access_with_profile(
     approved_env_names: &[String],
     named_profile: Option<&str>,
 ) -> Result<String, String> {
+    render_effective_access_with_forge(
+        config,
+        project,
+        harness,
+        saved,
+        approved_env_names,
+        named_profile,
+        None,
+    )
+}
+
+/// The launch runner supplies the runtime that injected the forge environment.
+/// Runtime injection replaces all reserved names before adding its entries.
+pub(crate) fn render_effective_access_with_forge(
+    config: &Config,
+    project: &Path,
+    harness: &str,
+    saved: Option<bool>,
+    approved_env_names: &[String],
+    named_profile: Option<&str>,
+    forge: Option<&crate::forge_auth::Runtime>,
+) -> Result<String, String> {
     let project_label = safe_path(project)?;
     // Launch-scoped SSH paths contain a PID and sequence number. Show stable,
     // descriptive placeholders so the disclosure is readable and can be
@@ -2536,6 +2821,11 @@ pub(crate) fn render_effective_access_with_profile(
             escape_control_bytes(name)
         ));
     }
+    if config.protect_git_metadata_enabled() {
+        lines.push(
+            "Git metadata protection: ENABLED (.git/hooks, .git/config, .git/commondir, worktree .git pointers, and .gitmodules write-protected)".into(),
+        );
+    }
     lines.extend([
         "Effective policy (every nondefault field):".into(),
         policy
@@ -2579,14 +2869,14 @@ pub(crate) fn render_effective_access_with_profile(
     );
     authority(
         config.ssh_enabled(),
-        "~/.ssh and SSH_AUTH_SOCK; read keys/config and request signatures; every loaded identity and reachable SSH service; jailed processes can impersonate the user",
+        "~/.ssh and SSH_AUTH_SOCK; read keys/config, request signatures, and on macOS query local/directory user and group records for OpenSSH; every loaded identity and reachable SSH service; jailed processes can impersonate the user",
     );
     authority(
         config
             .env_pass
             .iter()
             .any(|entry| crate::ssh_restricted::is_runtime_env(entry)),
-        "ALLOWED: launch-scoped selected-key SSH agent; request signatures without reading private keys or the ambient agent; selected identities and saved destination constraints; accepted accounts can be used during this jail run",
+        "ALLOWED: launch-scoped selected-key SSH agent; request signatures without reading private keys or the ambient agent (on macOS, permits local/directory user and group lookup for OpenSSH); selected identities and saved destination constraints; accepted accounts can be used during this jail run",
     );
     authority(
         config.github_enabled(),
@@ -2742,7 +3032,7 @@ pub(crate) fn render_effective_access_with_profile(
         lines.push(format!("- [WARN] ALLOWED: public hosts {}; filtered TCP connections; named hosts and subdomains with private/loopback resolution blocked; services can receive readable jail data", config.allow_hosts.iter().map(|v| escape_control_bytes(v)).collect::<Vec<_>>().join(", ")));
     }
     if !config.allow_private_hosts.is_empty() {
-        lines.push(format!("- [ERROR] OPEN: private-capable hosts {}; filtered TCP connections; named hosts may resolve to RFC1918/ULA/CGNAT addresses while metadata/link-local/loopback remain blocked; private services can receive readable jail data", config.allow_private_hosts.iter().map(|v| escape_control_bytes(v)).collect::<Vec<_>>().join(", ")));
+        lines.push(format!("- [ERROR] OPEN: private-capable hosts {}. Each entry allows its named port or ports 443 and 80 if omitted. Private services can receive readable jail data. Metadata, link-local, and loopback addresses stay blocked.", config.allow_private_hosts.iter().map(|v| escape_control_bytes(v)).collect::<Vec<_>>().join(", ")));
     }
     for (label, ports, effect) in [
         (
@@ -2822,47 +3112,27 @@ pub(crate) fn render_effective_access_with_profile(
                 .env_pass
                 .iter()
                 .any(|entry| crate::ssh_restricted::is_runtime_env(entry));
-            let forge_runtime = config
-                .env_pass
-                .iter()
-                .any(|entry| crate::forge_auth::is_runtime_env(entry))
-                && matches!(
-                    name.as_str(),
-                    "AI_JAIL_FORGE_TOKEN"
-                        | "AI_JAIL_FORGE_ORIGIN"
-                        | "AI_JAIL_FORGE_REPOSITORY"
-                        | "AI_JAIL_FORGE_AUTHORITY"
-                        | "GH_TOKEN"
-                        | "GITLAB_TOKEN"
-                        | "GITEA_TOKEN"
-                        | "GIT_CONFIG_COUNT"
-                        | "GIT_CONFIG_KEY_0"
-                        | "GIT_CONFIG_VALUE_0"
-                        | "GIT_CONFIG_KEY_1"
-                        | "GIT_CONFIG_VALUE_1"
-                        | "GIT_CONFIG_KEY_2"
-                        | "GIT_CONFIG_VALUE_2"
-                );
-            let forge_open = forge_runtime
-                && config
-                    .env_pass
-                    .iter()
-                    .any(|entry| entry == "AI_JAIL_FORGE_AUTHORITY=OPEN");
-            let category = if forge_open {
+            let forge_runtime =
+                forge.filter(|_| crate::forge_auth::is_runtime_env(&name));
+            let open = match forge_runtime {
+                Some(runtime) => runtime.is_open(),
+                None => config.env_pass.iter().any(|entry| {
+                    let entry_name =
+                        entry.split_once('=').map_or(entry.as_str(), |v| v.0);
+                    escape_control_bytes(entry_name) == name
+                        && open_env_entry(entry)
+                }),
+            };
+            let category = if open {
                 "[ERROR] OPEN"
-            } else if name == "MISE_NOT_FOUND_AUTO_INSTALL"
-                || restricted_ssh_runtime
-                || forge_runtime
-            {
-                "[WARN] ALLOWED"
             } else {
-                "[ERROR] OPEN"
+                "[WARN] ALLOWED"
             };
             if restricted_ssh_runtime {
                 lines.push(format!("- {category}: generated launch-scoped SSH variable {name}; points only to the dedicated agent or generated strict SSH configuration; jailed descendants can use the selected-key authority"));
-            } else if forge_open {
+            } else if forge_runtime.is_some() && open {
                 lines.push(format!("- {category}: unverified persistent forge runtime variable {name}; value hidden; jailed descendants can use and copy it, and ai-jail cannot prove the token lacks authority outside the selected repository"));
-            } else if forge_runtime {
+            } else if forge_runtime.is_some() {
                 lines.push(format!("- {category}: repository-bound forge runtime variable {name}; value hidden; jailed descendants can use and copy the launch credential, whose server-side repository scope is the security boundary"));
             } else {
                 lines.push(format!("- {category}: host environment variable {name} (value hidden); every jailed descendant can read, use, and copy the current launch value; allowed network access can carry it outside the jail"));
@@ -3009,6 +3279,120 @@ mod tests {
             project_strategy: crate::config::ProjectStrategy::Basename,
             root,
         }
+    }
+
+    fn review_of(
+        config: &Config,
+        forge: Option<&crate::forge_auth::Runtime>,
+    ) -> String {
+        render_effective_access_with_forge(
+            config,
+            &std::env::temp_dir(),
+            "claude",
+            None,
+            &[],
+            None,
+            forge,
+        )
+        .unwrap()
+    }
+
+    fn env_line<'a>(review: &'a str, name: &str) -> &'a str {
+        review
+            .lines()
+            .find(|l| {
+                l.contains(&format!("variable {name} "))
+                    || l.contains(&format!("variable {name};"))
+            })
+            .unwrap_or_else(|| panic!("no line for {name}"))
+    }
+
+    #[test]
+    fn review_labels_host_tokens_open_without_forge() {
+        let project = std::env::temp_dir();
+        let config = Config {
+            github: Some(true),
+            env_pass: [
+                "GH_TOKEN=gho_hostsecret",
+                "GITHUB_TOKEN=ghp_hostsecret",
+                "GL_TOKEN=gl_hostsecret",
+                "GITLAB_TOKEN=glpat_hostsecret",
+                "GITEA_TOKEN=gitea_hostsecret",
+                "GH_TOKEN",
+                "",
+                "=orphan",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Config::default()
+        };
+        let review = review_of(&config, None);
+        for name in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GL_TOKEN",
+            "GITLAB_TOKEN",
+            "GITEA_TOKEN",
+        ] {
+            let line = env_line(&review, name);
+            assert!(line.contains("[ERROR] OPEN: host environment"));
+        }
+        assert!(!review.contains("repository-bound forge runtime variable"));
+        assert!(!review.contains("hostsecret"));
+        assert!(!review.contains("orphan"));
+        assert!(effective_has_open_authority(&config, &project).unwrap());
+    }
+
+    #[test]
+    fn manually_supplied_reserved_names_stay_open_without_forge() {
+        let project = std::env::temp_dir();
+        let config = Config {
+            env_pass: [
+                "AI_JAIL_FORGE_TOKEN=manual",
+                "AI_JAIL_FORGE_TOKEN=",
+                "AI_JAIL_FORGE_AUTHORITY=SCOPED",
+                "GH_TOKEN=manual",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Config::default()
+        };
+        let review = review_of(&config, None);
+        assert!(!review.contains("repository-bound forge runtime variable"));
+        assert!(env_line(&review, "GH_TOKEN").contains("[ERROR] OPEN: host"));
+        // The gate agrees with the text even with no `github` grant.
+        assert!(effective_has_open_authority(&config, &project).unwrap());
+    }
+
+    #[test]
+    fn forge_applied_scoped_is_allowed() {
+        let project = std::env::temp_dir();
+        let mut config = Config::default();
+        // A hand-supplied token is replaced by the real injection.
+        config.env_pass.push("GH_TOKEN=manual".into());
+        let runtime =
+            crate::forge_auth::Runtime::synthetic(true, "ghs_issuedsecret");
+        runtime.apply(&mut config);
+        let review = review_of(&config, Some(&runtime));
+        let line = env_line(&review, "GH_TOKEN");
+        assert!(line.contains("[WARN] ALLOWED: repository-bound"));
+        assert!(!review.contains("ghs_issuedsecret"));
+        assert!(!review.contains("manual"));
+        assert!(!review.contains("[ERROR] OPEN: host environment"));
+        // Same environment without provenance is all OPEN.
+        assert!(effective_has_open_authority(&config, &project).unwrap());
+    }
+
+    #[test]
+    fn forge_applied_unverified_is_open() {
+        let mut config = Config::default();
+        let runtime =
+            crate::forge_auth::Runtime::synthetic(false, "glpat_issuedsecret");
+        runtime.apply(&mut config);
+        let review = review_of(&config, Some(&runtime));
+        let line = env_line(&review, "GITLAB_TOKEN");
+        assert!(line.contains("[ERROR] OPEN: unverified"));
+        assert!(!review.contains("glpat_issuedsecret"));
     }
 
     #[test]
@@ -3287,10 +3671,58 @@ mod tests {
         assert!(!selection.ssh);
         assert!(!selection.github);
         assert!(!selection.container_engine);
-        assert!(selection.additional.explicit);
+        assert!(!selection.additional.explicit);
         assert!(!selection.additional.any_enabled());
         assert!(selection.ro_dirs.is_empty());
         assert!(selection.rw_dirs.is_empty());
+
+        let reviewed_constraint = Selection::from_project_grants(
+            &Config {
+                audio: Some(false),
+                ..Config::default()
+            },
+            "claude",
+            &[],
+            None,
+        );
+        assert!(reviewed_constraint.additional.explicit);
+        assert!(!reviewed_constraint.additional.audio);
+    }
+
+    #[test]
+    fn unreviewed_first_run_additional_choices_preserve_named_profile_grants() {
+        let first_run =
+            initial_selection(&Config::default(), "omp", &[], None, true);
+        assert!(!first_run.additional.explicit);
+        let proposed = first_run.grants("omp");
+        assert!(proposed.audio.is_none());
+        assert!(proposed.terminal_passthrough.is_none());
+
+        let profile_layer = Config {
+            network: Some(true),
+            audio: Some(true),
+            terminal_passthrough: Some(true),
+            agent_state: Some(true),
+            ..Config::default()
+        };
+        let cli = crate::cli::CliArgs {
+            profile: Some("mine".into()),
+            command: vec!["omp".into()],
+            ..crate::cli::CliArgs::default()
+        };
+        let effective = crate::build_onboarding_effective(
+            profile_layer,
+            proposed,
+            &cli,
+            Config::default(),
+            Path::new("/work/project"),
+            false,
+        )
+        .unwrap();
+        assert!(effective.network_enabled());
+        assert!(effective.audio_enabled());
+        assert!(effective.terminal_passthrough_enabled());
+        assert!(effective.agent_state_enabled());
     }
 
     #[test]
@@ -3410,6 +3842,7 @@ mod tests {
             explicit: true,
             share_host_home: true,
             lockdown: true,
+            protect_git_metadata: true,
             systemd_user: true,
             gpu: true,
             tailscale: true,
@@ -3499,7 +3932,7 @@ mod tests {
         };
         apply_wrapper_request(&mut selection, &secret);
         let profile = selection.profile_for(&["claude".into()]);
-        assert_eq!(profile.grants.allow_private_hosts, ["192.168.0.90"]);
+        assert_eq!(profile.grants.allow_private_hosts, ["192.168.0.90:49374"]);
         assert_eq!(
             profile.grants.secret_hosts.get("AI_MEMORY_AUTH_TOKEN"),
             Some(&"192.168.0.90".into())
@@ -3651,6 +4084,24 @@ mod tests {
         for kind in ["ssh", "github", "network", "loopback-connect"] {
             assert_eq!(open_grant(kind, "claude", None).risk, Risk::Open);
         }
+        let ssh = open_grant("ssh", "claude", Some(true)).render();
+        assert!(ssh.contains("user/group records"), "{ssh}");
+        let effective = render_effective_access(
+            &Config {
+                command: vec!["claude".into()],
+                ssh: Some(true),
+                ..Config::default()
+            },
+            Path::new("/work/project"),
+            "claude",
+            Some(true),
+            &[],
+        )
+        .unwrap();
+        assert!(
+            effective.contains("user and group records for OpenSSH"),
+            "{effective}"
+        );
     }
 
     #[test]
@@ -3673,6 +4124,7 @@ mod tests {
             restricted_ssh_grant(&policy, "claude", Some(true)).render();
         assert!(rendered.contains("SHA256:fixture"));
         assert!(rendered.contains("private key files"));
+        assert!(rendered.contains("user and group lookup"));
         assert!(rendered.contains("Only verified destination constraints"));
         assert!(rendered.contains("github.com"));
     }
@@ -3881,13 +4333,18 @@ mod tests {
             "claude",
             Path::new("/work/wt"),
             Some(Path::new("/work/main")),
+            Some("mine"),
         )
         .unwrap();
         assert!(shared.contains("/work/main"));
         assert!(shared.contains("shared with its linked worktrees"));
+        assert!(shared.contains("Profile: mine"));
+        assert!(shared.contains("trusted global layer"));
         assert!(!shared.contains("AJ-"));
-        let own = plain_header("claude", Path::new("/work/wt"), None).unwrap();
+        let own =
+            plain_header("claude", Path::new("/work/wt"), None, None).unwrap();
         assert!(!own.contains("Policy"));
+        assert!(!own.contains("Profile"));
     }
 
     #[test]

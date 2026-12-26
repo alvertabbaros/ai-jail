@@ -110,13 +110,21 @@ The interface is dense, restrained, and optimized for careful review.
 - ALLOWED capability rows toggle immediately with `Space` or `Enter`; there is
   no redundant confirmation. Disabled broad rows say `CLOSED`; enabled broad
   rows say `OPEN`. Opening authority uses the shared confirmation dialog.
+- GitHub App permissions use `ai-jail forge setup` because setup verifies
+  the repository identity and stores the App key outside the checkout.
+  Checks and Actions are separate read-only choices there. Effective-access
+  review reports the saved forge scopes without loading the key for review.
 - Docker/Podman daemon control is a first-page OPEN capability and is closed by
   every preset. The row and detail state that daemon control can mount host
   paths and bypass filesystem isolation.
 - The network row names only unrestricted access. Its detail distinguishes the
   three effective states: offline, selected hosts through filtered egress, and
   unrestricted. A closed unrestricted row must never imply that selected-host
-  access is also closed.
+  access is also closed. If the CLI, global config, or a named profile opens
+  unrestricted network for a launch, the effective-access review shows OPEN.
+  Saved model API hosts remain in the project policy for later launches.
+  The review and CLI preview preserve named ports on private-host entries.
+  A private-host entry without a port allows ports 443 and 80.
 - Less common human-facing grants live in one `Additional capabilities`
   screen. It shows only platform-relevant entries, never changes a preset, and
   uses the same immediate ALLOWED toggles and explicit OPEN dialogs as the main
@@ -131,6 +139,18 @@ The interface is dense, restrained, and optimized for careful review.
   Reviewed disabled choices persist as constraints; the CLI preview names
   `--terminal-appearance` or `--no-terminal-appearance`. The complete
   effective-access review names enabled and closed terminal-appearance states.
+- `Protect .git hooks & config` is an ALLOWED, default-off Additional
+  restriction (`--protect-git-metadata` / `--no-protect-git-metadata`,
+  `protect_git_metadata = true`) that blocks writes to `.git/hooks`,
+  `.git/config`, `.git/commondir`, linked-worktree `.git` pointer files, and
+  `.gitmodules` inside the writable project while keeping normal commits
+  working. Leaving it unchecked in onboarding does not override a global
+  `protect_git_metadata = true` policy; when active, the complete
+  effective-access review reports `Git metadata protection: ENABLED`.
+
+The Linux GPU devices choice covers WSL2's `/dev/dxg` under the same grant
+as native Linux GPU devices. The access review describes it as direct host
+device access.
 
 ## Directory chooser
 
@@ -168,6 +188,9 @@ The interface is dense, restrained, and optimized for careful review.
 - Every newly approved host variable shows complete disclosure followed by
   the shared confirmation dialog, because authority cannot be verified from
   its name. Cancel is focused by default. Apply/Back actions are explicit.
+- The launch review uses the actual forge runtime to distinguish verified
+  repository credentials from OPEN host tokens. A name such as `GH_TOKEN`
+  does not establish scope.
 
 ## Selected-key SSH editor
 
@@ -222,11 +245,19 @@ must still appear in the final `Complete effective access` review.
   by hand in the global file and onboarding only edits per-project grants;
   offering it there would let the onboarding screen select trusted authority
   it cannot show in full. It is unrelated to the onboarding access profile
-  (the per-project grants these screens edit). The review shows
-  `Named profile: profile=NAME (a trusted global layer)`, and every field it
-  widens is printed as a `profile=NAME widens=FIELD` line before the launch.
+  (the per-project grants these screens edit). When `--profile NAME` is passed
+  to an onboarding run, the header notes `Profile  NAME` as an active trusted
+  global layer that is not saved to the project, and unreviewed Additional
+  capabilities leave that layer's grants intact unless explicitly constrained.
+  The final review shows `Named profile: profile=NAME (a trusted global layer)`,
+  and every field it widens is printed as a `profile=NAME widens=FIELD` line
+  before the launch.
 - `--cpus LIST` and `cpus`: the CPU set, locked by seccomp, Linux only. The
   review shows it as `cpus=LIST`.
+- `--claude-dir PATH` and `claude_dir`: an explicit Claude config directory
+  (`CLAUDE_CONFIG_DIR`), trusted-global or CLI only. It names a host path
+  that onboarding cannot validate as a checklist row. The review shows it as
+  `claude-dir PATH`.
 
 ## Plain-terminal fallback
 

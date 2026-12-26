@@ -13,6 +13,7 @@ use std::os::unix::fs::{
     DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(crate) const MIGRATION_VERSION: u32 = 1;
 
@@ -125,6 +126,10 @@ pub(crate) struct LegacyMaskPlaceholder {
     path: Option<PathBuf>,
     dev: u64,
     ino: u64,
+    /// The placeholder, under a shared `flock` while this launch uses it.
+    /// The last launch to hold it removes it. `None` where the filesystem
+    /// has no `flock`: there the launch that created it removes it.
+    lock: Option<File>,
     /// Whether bwrap can bind the empty file over the legacy `.ai-jail`
     /// name. False when the project filesystem is read-only: the file
     /// cannot exist there, and bwrap cannot create a mountpoint for it.
@@ -148,11 +153,55 @@ impl Drop for StoreLock {
     }
 }
 
+enum Share {
+    Held(LegacyMaskPlaceholder),
+    /// Something else has the name: a real legacy file, a symlink.
+    NotAPlaceholder,
+    /// It is being removed at this moment.
+    Busy,
+}
+
+/// Never through a symlink, and without waiting on a FIFO.
+fn open_placeholder(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(
+            nix::libc::O_NOFOLLOW
+                | nix::libc::O_CLOEXEC
+                | nix::libc::O_NONBLOCK,
+        )
+        .open(path)
+}
+
+fn try_flock(file: &File, operation: nix::libc::c_int) -> std::io::Result<()> {
+    let operation = operation | nix::libc::LOCK_NB;
+    match unsafe { nix::libc::flock(file.as_raw_fd(), operation) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Whether another launch holds this placeholder. When none does, `file`
+/// keeps it until closed, so that no launch starts to share it meanwhile.
+fn held_by_another_launch(file: &File) -> bool {
+    try_flock(file, nix::libc::LOCK_EX)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+fn is_at(file: &File, path: &Path) -> bool {
+    match (file.metadata(), fs::symlink_metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
 impl LegacyMaskPlaceholder {
     pub(crate) fn prepare(paths: &StorePaths) -> Result<Self, String> {
         Self::prepare_with(paths, |path| {
             OpenOptions::new()
                 .create_new(true)
+                .read(true)
                 .write(true)
                 .mode(0o600)
                 .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
@@ -162,48 +211,121 @@ impl LegacyMaskPlaceholder {
 
     fn prepare_with(
         paths: &StorePaths,
-        open: impl FnOnce(&Path) -> std::io::Result<File>,
+        mut create: impl FnMut(&Path) -> std::io::Result<File>,
     ) -> Result<Self, String> {
+        /// How often another launch may take the name, or drop it, first.
+        const ATTEMPTS: usize = 16;
         let path = paths.canonical_project.join(".ai-jail");
-        if !paths.project.is_file() || path.exists() {
-            return Ok(Self {
-                path: None,
-                dev: 0,
-                ino: 0,
-                mountable: true,
-            });
+        if !paths.project.is_file() {
+            return Ok(Self::not_ours(true));
         }
-        let file = match open(&path) {
+        let mut refused = None;
+        for _ in 0..ATTEMPTS {
+            if path.exists() {
+                match Self::share(&path) {
+                    Share::Held(placeholder) => return Ok(placeholder),
+                    Share::NotAPlaceholder => return Ok(Self::not_ours(true)),
+                    Share::Busy => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                }
+            }
+            match create(&path) {
+                Ok(file) => match Self::hold_file(file, &path, true) {
+                    Share::Held(placeholder) => return Ok(placeholder),
+                    Share::NotAPlaceholder => return Ok(Self::not_ours(true)),
+                    Share::Busy => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                },
+                // A read-only project cannot contain the legacy file, and
+                // bwrap cannot create the mountpoint the mask needs. Skipping
+                // the mask grants nothing: the path is guaranteed absent.
+                Err(error)
+                    if error.raw_os_error() == Some(nix::libc::EROFS) =>
+                {
+                    output::security_warn(&format!(
+                        "Legacy .ai-jail mask skipped: {} is on a read-only filesystem, so the file cannot exist there",
+                        paths.canonical_project.display()
+                    ));
+                    return Ok(Self::not_ours(false));
+                }
+                // Another launch was faster, or a dangling symlink, which
+                // never "exists" and is refused after the last attempt.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    refused = Some(error);
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Cannot create secure legacy config mask {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        match refused {
+            Some(error) if !path.exists() => Err(format!(
+                "Cannot create secure legacy config mask {}: {error}",
+                path.display()
+            )),
+            _ => Ok(Self::not_ours(true)),
+        }
+    }
+
+    /// The name is masked as it is and left alone afterwards.
+    fn not_ours(mountable: bool) -> Self {
+        Self {
+            path: None,
+            dev: 0,
+            ino: 0,
+            lock: None,
+            mountable,
+        }
+    }
+
+    /// Hold an existing placeholder at `path`.
+    fn share(path: &Path) -> Share {
+        let file = match open_placeholder(path) {
             Ok(file) => file,
-            // A read-only project cannot contain the legacy file, and
-            // bwrap cannot create the mountpoint the mask needs. Skipping
-            // the mask grants nothing: the path is guaranteed absent.
-            Err(error) if error.raw_os_error() == Some(nix::libc::EROFS) => {
-                output::security_warn(&format!(
-                    "Legacy .ai-jail mask skipped: {} is on a read-only filesystem, so the file cannot exist there",
-                    paths.canonical_project.display()
-                ));
-                return Ok(Self {
-                    path: None,
-                    dev: 0,
-                    ino: 0,
-                    mountable: false,
-                });
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Share::Busy;
             }
-            Err(error) => {
-                return Err(format!(
-                    "Cannot create secure legacy config mask {}: {error}",
-                    path.display()
-                ));
-            }
+            Err(_) => return Share::NotAPlaceholder,
         };
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("Cannot verify {}: {e}", path.display()))?;
-        Ok(Self {
-            path: Some(path),
+        Self::hold_file(file, path, false)
+    }
+
+    fn hold_file(file: File, path: &Path, created: bool) -> Share {
+        let Ok(meta) = file.metadata() else {
+            return Share::NotAPlaceholder;
+        };
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.len() != 0
+            || meta.mode() & 0o777 != 0o600
+            || meta.uid() != unsafe { nix::libc::geteuid() }
+        {
+            return Share::NotAPlaceholder;
+        }
+        let lock = match try_flock(&file, nix::libc::LOCK_SH) {
+            // Removed between open/create and the lock.
+            Ok(()) if !is_at(&file, path) => return Share::Busy,
+            Ok(()) => Some(file),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Share::Busy;
+            }
+            Err(_) if created => None,
+            Err(_) => return Share::NotAPlaceholder,
+        };
+        Share::Held(Self {
+            path: Some(path.to_path_buf()),
             dev: meta.dev(),
             ino: meta.ino(),
+            lock,
             mountable: true,
         })
     }
@@ -216,11 +338,15 @@ impl LegacyMaskPlaceholder {
 impl Drop for LegacyMaskPlaceholder {
     fn drop(&mut self) {
         let Some(path) = &self.path else { return };
+        if self.lock.as_ref().is_some_and(held_by_another_launch) {
+            return;
+        }
         let Ok(meta) = fs::symlink_metadata(path) else {
             return;
         };
         if meta.is_file()
             && !meta.file_type().is_symlink()
+            && meta.nlink() == 1
             && meta.dev() == self.dev
             && meta.ino() == self.ino
             && meta.len() == 0
@@ -313,7 +439,7 @@ fn store_has_external_policy(paths: &StorePaths) -> bool {
 pub(crate) fn load_project_strategy(
     paths: &StorePaths,
 ) -> Result<ProjectStrategy, String> {
-    if paths.global.exists() {
+    if paths.has_global_file()? {
         Ok(load_global(paths)?.project_strategy)
     } else {
         config::load_legacy_global_project_strategy()
@@ -324,16 +450,94 @@ fn path_is_within(path: &Path, dir: &Path) -> bool {
     path == dir || path.starts_with(dir)
 }
 
+const PROTECTED_PROJECT_SYSTEM_ROOTS: &[&str] = &[
+    "/proc", "/dev", "/sys", "/tmp", "/run", "/etc", "/usr", "/var", "/bin",
+    "/sbin", "/lib", "/lib64", "/System", "/Library", "/private",
+];
+
+/// Refuse launch/policy directories broad enough to shadow the sandbox's own
+/// isolated mounts (`/`, `$HOME` or an ancestor of `$HOME`, and system roots
+/// such as `/proc`, `/dev`, `/tmp`, `/run`, `/etc`, `/usr`, `/var`). Narrower
+/// subdirectories inside `/tmp` or `$HOME` remain valid project directories.
+pub(crate) fn validate_project_dir(
+    canonical_project: &Path,
+) -> Result<(), String> {
+    let canonical_home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|home| crate::sandbox::canonicalize_existing_prefix(&home));
+    let system_roots: Vec<PathBuf> = PROTECTED_PROJECT_SYSTEM_ROOTS
+        .iter()
+        .map(Path::new)
+        .filter(|path| path.exists())
+        .map(crate::sandbox::canonicalize_existing_prefix)
+        .collect();
+    validate_project_dir_with(
+        canonical_project,
+        canonical_home.as_deref(),
+        &system_roots,
+    )
+}
+
+fn validate_project_dir_with(
+    canonical_project: &Path,
+    canonical_home: Option<&Path>,
+    protected_system_roots: &[PathBuf],
+) -> Result<(), String> {
+    if canonical_project == Path::new("/") {
+        return Err(
+            "Refusing project directory /: binding the filesystem root would \
+             shadow the sandbox's isolated /proc, /dev, /tmp, and /run mounts; \
+             run ai-jail from a project directory"
+                .into(),
+        );
+    }
+    if let Some(home) = canonical_home
+        && path_is_within(home, canonical_project)
+    {
+        return Err(format!(
+            "Refusing project directory {}: starting from $HOME or an ancestor \
+             of $HOME ({}) would shadow home-directory isolation; run ai-jail \
+             from a project subdirectory",
+            canonical_project.display(),
+            home.display()
+        ));
+    }
+    if let Some(system_root) = protected_system_roots
+        .iter()
+        .find(|root| path_is_within(root, canonical_project))
+    {
+        return Err(format!(
+            "Refusing project directory {}: binding {} or an ancestor of it \
+             would shadow the sandbox's isolated system mounts; run ai-jail \
+             from a project subdirectory",
+            canonical_project.display(),
+            system_root.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve `path` the way the sandbox backends resolve a rule: a missing
+/// tail is re-attached to its deepest existing (canonical) ancestor, so a
+/// not-yet-created exposure under a symlink into the trusted store is
+/// compared against the store's real path, not the symlink's spelling.
 fn canonical_or_absolute(path: &Path) -> Result<PathBuf, String> {
-    if path.exists() {
-        fs::canonicalize(path)
-            .map_err(|e| format!("Cannot resolve {}: {e}", path.display()))
-    } else if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .map_err(|e| format!("Cannot resolve {}: {e}", path.display()))
+    // Asked once: another launch's placeholder may go between two questions.
+    match fs::canonicalize(path) {
+        Ok(canonical) => Ok(canonical),
+        Err(e) if path.exists() => {
+            Err(format!("Cannot resolve {}: {e}", path.display()))
+        }
+        Err(_) if path.is_absolute() => {
+            Ok(crate::sandbox::canonicalize_existing_prefix(path))
+        }
+        Err(_) => std::env::current_dir()
+            .map(|cwd| {
+                crate::sandbox::canonicalize_existing_prefix(&cwd.join(path))
+            })
+            .map_err(|e| format!("Cannot resolve {}: {e}", path.display())),
     }
 }
 
@@ -356,18 +560,21 @@ fn reject_overlap(
 
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn validate_resolved_exposures<'a>(
-    exposures: impl IntoIterator<Item = (&'a Path, &'a Path)>,
+    exposures: impl IntoIterator<Item = (&'a Path, &'a Path, bool)>,
     later_denies: impl IntoIterator<Item = &'a Path>,
+    linked_global: Option<&Path>,
 ) -> Result<(), String> {
     let Some(root) = trusted_store_root() else {
         return Ok(());
     };
     let root = canonical_or_absolute(&root)?;
-    let denied = later_denies
+    let denies: Vec<_> = later_denies
         .into_iter()
-        .any(|path| canonical_or_absolute(path).is_ok_and(|path| path == root));
-    for (source, destination) in exposures {
+        .filter_map(|path| canonical_or_absolute(path).ok())
+        .collect();
+    for (source, destination, writable) in exposures {
         let source = canonical_or_absolute(source)?;
+        let destination_is_physical_source = destination == source;
         let destination = canonical_or_absolute(destination)?;
         if source == root || source.starts_with(&root) {
             return Err(format!(
@@ -376,7 +583,9 @@ pub(crate) fn validate_resolved_exposures<'a>(
                 root.display()
             ));
         }
-        if root.starts_with(&source) && !(source == destination && denied) {
+        if root.starts_with(&source)
+            && !(source == destination && denies.contains(&root))
+        {
             return Err(format!(
                 "Refusing resolved host exposure {} -> {} because it contains trusted config store {} without a later mandatory deny",
                 source.display(),
@@ -384,11 +593,40 @@ pub(crate) fn validate_resolved_exposures<'a>(
                 root.display()
             ));
         }
+        if let Some(target) = linked_global
+            && target.starts_with(&source)
+            && (source == target
+                || writable
+                || !destination_is_physical_source
+                || !denies.iter().any(|deny| deny == target))
+        {
+            return Err(format!(
+                "Refusing host exposure {} -> {} because it would expose linked global config {}",
+                source.display(),
+                destination.display(),
+                target.display()
+            ));
+        }
     }
     Ok(())
 }
 
 impl StorePaths {
+    pub(crate) fn has_global_file(&self) -> Result<bool, String> {
+        if !self.available {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(&self.global) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(false)
+            }
+            Err(error) => {
+                Err(format!("Cannot stat {}: {error}", self.global.display()))
+            }
+        }
+    }
+
     pub(crate) fn discover(cwd: &Path) -> Result<Self, String> {
         let canonical_project = fs::canonicalize(cwd).map_err(|e| {
             format!("Cannot resolve project directory {}: {e}", cwd.display())
@@ -404,12 +642,21 @@ impl StorePaths {
             }
             Err(error) => return Err(error),
         };
-        if path_is_within(&root, &canonical_project) {
+        if canonical_project == Path::new("/") {
+            return validate_project_dir(&canonical_project)
+                .map(|()| unreachable!());
+        }
+        let canonical_root =
+            crate::sandbox::canonicalize_existing_prefix(&root);
+        if path_is_within(&root, &canonical_project)
+            || path_is_within(&canonical_root, &canonical_project)
+        {
             return Err(format!(
                 "Refusing trusted config store inside project: {}",
                 root.display()
             ));
         }
+        validate_project_dir(&canonical_project)?;
         let identity = project_identity(&canonical_project);
         let legacy_global = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -469,7 +716,7 @@ impl StorePaths {
             Err(reason) => return Ok((self, Some(reason))),
         };
         let canonical_store =
-            fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+            crate::sandbox::canonicalize_existing_prefix(&self.root);
         if path_is_within(&self.root, &root)
             || path_is_within(&canonical_store, &root)
         {
@@ -478,6 +725,7 @@ impl StorePaths {
                 self.root.display()
             ));
         }
+        validate_project_dir(&root)?;
         let identity = project_identity(&root);
         self.project = self
             .root
@@ -692,7 +940,10 @@ fn read_legacy_regular(path: &Path) -> Result<Option<LegacyFile>, String> {
         nix::libc::openat(
             dir.as_raw_fd(),
             name.as_ptr(),
-            nix::libc::O_RDONLY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC,
+            nix::libc::O_RDONLY
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_CLOEXEC
+                | nix::libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -811,22 +1062,107 @@ pub(crate) fn load_project_for_status(
 }
 
 pub(crate) fn load_global(paths: &StorePaths) -> Result<GlobalConfig, String> {
-    if !validate_store_for_read(paths)? {
-        return Ok(GlobalConfig::default());
+    load_global_with_source(paths).map(|(config, _)| config)
+}
+
+/// Only the global policy's final filename can be a dotfile-manager link.
+/// Read and update the validated physical target, never the link pathname.
+fn global_policy_path(paths: &StorePaths) -> Result<PathBuf, String> {
+    let path = &paths.global;
+    let link = match fs::read_link(path) {
+        Ok(link) => link,
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(nix::libc::EINVAL | nix::libc::ENOENT)
+            ) =>
+        {
+            return Ok(path.clone());
+        }
+        Err(error) => {
+            return Err(format!("Cannot read {}: {error}", path.display()));
+        }
+    };
+    let target = fs::canonicalize(path).map_err(|error| {
+        format!(
+            "Cannot resolve global config symlink {}: {error}",
+            path.display()
+        )
+    })?;
+    if target != config::to_absolute(link, &paths.root) {
+        return Err(format!(
+            "Global config symlink {} must point directly to a physical file",
+            path.display()
+        ));
     }
-    let Some(raw) = read_trusted_regular(&paths.global)? else {
-        return Ok(GlobalConfig::default());
+    if target.starts_with(&paths.canonical_project)
+        || target.starts_with(&paths.policy_root)
+        || target.starts_with(&paths.root)
+    {
+        return Err(format!(
+            "Global config symlink target {} must be outside the project, policy checkout, and trusted store",
+            target.display()
+        ));
+    }
+    let uid = unsafe { nix::libc::geteuid() };
+    // A build sandbox can present the filesystem root's owner under a
+    // different UID. That owner already controls this path hierarchy.
+    let root_uid = fs::symlink_metadata("/")
+        .map_err(|error| format!("Cannot stat /: {error}"))?
+        .uid();
+    let parents: Vec<_> = target.ancestors().skip(1).collect();
+    for parent in parents.into_iter().rev() {
+        let meta = fs::symlink_metadata(parent).map_err(|error| {
+            format!("Cannot stat {}: {error}", parent.display())
+        })?;
+        if !meta.is_dir()
+            || (meta.uid() != 0 && meta.uid() != uid && meta.uid() != root_uid)
+            || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+        {
+            return Err(format!(
+                "Unsafe parent directory {} for linked global config",
+                parent.display()
+            ));
+        }
+    }
+    Ok(target)
+}
+
+fn read_global_policy(
+    paths: &StorePaths,
+    path: &Path,
+) -> Result<Option<Vec<u8>>, String> {
+    let raw = read_trusted_regular(path)?;
+    if raw.is_none() && path != paths.global {
+        return Err(format!(
+            "Global config symlink target {} disappeared",
+            path.display()
+        ));
+    }
+    Ok(raw)
+}
+
+pub(crate) fn load_global_with_source(
+    paths: &StorePaths,
+) -> Result<(GlobalConfig, Option<PathBuf>), String> {
+    if !validate_store_for_read(paths)? {
+        return Ok((GlobalConfig::default(), None));
+    }
+    let path = global_policy_path(paths)?;
+    let Some(raw) = read_global_policy(paths, &path)? else {
+        return Ok((GlobalConfig::default(), None));
     };
     let text = std::str::from_utf8(&raw).map_err(|e| {
         format!("Failed to parse {}: {e}", paths.global.display())
     })?;
-    config::parse_global_toml(text).map_err(|e| {
+    let config = config::parse_global_toml(text).map_err(|e| {
         format!(
             "Failed to parse {}: {}",
             paths.global.display(),
             config::redact_env_assignments(&e)
         )
-    })
+    })?;
+    Ok((config, (path != paths.global).then_some(path)))
 }
 
 pub(crate) fn migrate(
@@ -933,11 +1269,11 @@ fn migrate_global(
     let prior_digest_matches =
         read_global_provenance(&paths.global_provenance)?
             .is_some_and(|provenance| provenance.source_digest == digest);
-    if paths.global.exists() {
-        let existing =
-            read_trusted_regular(&paths.global)?.ok_or_else(|| {
-                "Global config disappeared during migration".to_string()
-            })?;
+    if paths.has_global_file()? {
+        let path = global_policy_path(paths)?;
+        let existing = read_global_policy(paths, &path)?.ok_or_else(|| {
+            "Global config disappeared during migration".to_string()
+        })?;
         if existing != raw && !prior_digest_matches {
             return Err(format!(
                 "Conflicting global configs at {} and {}; neither was removed",
@@ -1102,6 +1438,20 @@ fn migrate_project(
     let Some(source) = read_legacy_regular(&paths.legacy_project)? else {
         return Ok(());
     };
+    // An empty file states no policy. It is the mask placeholder of a launch
+    // that is still running, unless nobody holds it: then a crash left it.
+    let legacy = &paths.legacy_project;
+    let _unused =
+        match source.bytes.is_empty().then(|| open_placeholder(legacy)) {
+            None => None,
+            Some(Ok(file))
+                if !held_by_another_launch(&file) && is_at(&file, legacy) =>
+            {
+                Some(file)
+            }
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => None,
+            Some(_) => return Ok(()),
+        };
     let raw = &source.bytes;
     let text = std::str::from_utf8(raw).map_err(|e| {
         format!("Failed to parse {}: {e}", paths.legacy_project.display())
@@ -1453,6 +1803,7 @@ enum DirectionalAuthority {
     Pictures,
     PrivateHome,
     Lockdown,
+    ProtectGitMetadata,
     Landlock,
     Seccomp,
     Rlimits,
@@ -1616,6 +1967,11 @@ const CONFIG_FIELD_POLICY: &[ConfigFieldPolicy] = &[
     directional_policy!("browser_profile", BrowserProfile, "browser-profile"),
     directional_policy!("private_home", PrivateHome, "host-home"),
     directional_policy!("lockdown", Lockdown, "disable-lockdown"),
+    directional_policy!(
+        "protect_git_metadata",
+        ProtectGitMetadata,
+        "disable-git-metadata-protection"
+    ),
     directional_policy!("no_landlock", Landlock, "disable-landlock"),
     excluded_policy!("no_status_bar", Preference),
     excluded_policy!("status_bar_style", Preference),
@@ -1721,6 +2077,10 @@ impl DirectionalAuthority {
             }
             Self::Lockdown => {
                 c.lockdown == Some(false) && b.lockdown == Some(true)
+            }
+            Self::ProtectGitMetadata => {
+                c.protect_git_metadata == Some(false)
+                    && b.protect_git_metadata == Some(true)
             }
             Self::Landlock => {
                 c.no_landlock == Some(true) && b.no_landlock != Some(true)
@@ -2105,7 +2465,8 @@ pub(crate) fn save_global_preferences(
     status_bar_style: Option<&str>,
 ) -> Result<(), String> {
     let _lock = paths.prepare()?;
-    let raw = read_trusted_regular(&paths.global)?.unwrap_or_default();
+    let path = global_policy_path(paths)?;
+    let raw = read_global_policy(paths, &path)?.unwrap_or_default();
     let text = std::str::from_utf8(&raw).map_err(|e| {
         format!("Failed to parse {}: {e}", paths.global.display())
     })?;
@@ -2133,7 +2494,7 @@ pub(crate) fn save_global_preferences(
     if !encoded.same_policy(&expected) {
         return Err(format!("Cannot preserve {}", paths.global.display()));
     }
-    durable_write(&paths.global, body.as_bytes())?;
+    durable_write(&path, body.as_bytes())?;
     let checked = load_global(paths)?;
     if !checked.same_policy(&expected) {
         return Err(format!("Failed to verify {}", paths.global.display()));
@@ -2319,6 +2680,46 @@ fn sync_file(file: &File) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_exposure_under_symlink_into_store_is_refused() {
+        // A not-yet-created map (#208/#297) under a symlink into the
+        // trusted store must be refused like an existing one: Seatbelt
+        // resolves the existing prefix, so the guard must too.
+        use crate::test_utils::{ENV_LOCK, EnvVarGuard};
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = canonical_temp_dir()
+            .join(format!("ai-jail-store-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let xdg = root.join("xdg");
+        let store = xdg.join("ai-jail");
+        fs::create_dir_all(store.join("projects")).unwrap();
+        let _xdg = EnvVarGuard::set("XDG_CONFIG_HOME", &xdg);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&store, &link).unwrap();
+
+        let sneaky = link.join("projects/other.toml");
+        assert!(!sneaky.exists());
+        let err = validate_resolved_exposures(
+            [(sneaky.as_path(), sneaky.as_path(), true)],
+            [],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("trusted config store"), "{err}");
+
+        // Control: a missing path outside the store stays allowed.
+        let outside = root.join("elsewhere/new.lock");
+        assert_eq!(
+            validate_resolved_exposures(
+                [(outside.as_path(), outside.as_path(), true)],
+                [],
+                None,
+            ),
+            Ok(())
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn canonical_temp_dir() -> PathBuf {
         fs::canonicalize(std::env::temp_dir()).unwrap()
@@ -2639,6 +3040,7 @@ mod tests {
             pictures: Some(false),
             private_home: Some(true),
             lockdown: Some(true),
+            protect_git_metadata: Some(true),
             no_landlock: Some(false),
             no_seccomp: Some(false),
             no_rlimits: Some(false),
@@ -2684,6 +3086,7 @@ mod tests {
             pictures: Some(true),
             private_home: Some(false),
             lockdown: Some(false),
+            protect_git_metadata: Some(false),
             no_landlock: Some(true),
             no_seccomp: Some(true),
             no_rlimits: Some(true),
@@ -2977,6 +3380,7 @@ mod tests {
             path: Some(path.clone()),
             dev: meta.dev(),
             ino: meta.ino() + 1,
+            lock: None,
             mountable: true,
         });
         assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
@@ -3005,6 +3409,103 @@ mod tests {
 
         assert!(!placeholder.legacy_mask_mountable());
         assert!(!project.join(".ai-jail").exists());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    /// A project with a stored policy, which is when a placeholder is made.
+    fn project_with_policy(name: &str) -> (PathBuf, StorePaths, PathBuf) {
+        let base = canonical_temp_dir()
+            .join(format!("ai-jail-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let project = base.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let paths =
+            store_paths_at(&project, &base.join("store"), &base.join("home"));
+        fs::create_dir_all(paths.project.parent().unwrap()).unwrap();
+        fs::write(&paths.project, "").unwrap();
+        (base, paths, project.join(".ai-jail"))
+    }
+
+    #[test]
+    fn last_launch_using_the_placeholder_removes_it() {
+        let (base, paths, mask) = project_with_policy("placeholder-shared");
+        let first = LegacyMaskPlaceholder::prepare(&paths).unwrap();
+        let second = LegacyMaskPlaceholder::prepare(&paths).unwrap();
+        drop(first);
+        assert!(mask.exists(), "the second launch still masks it");
+        let third = LegacyMaskPlaceholder::prepare(&paths).unwrap();
+        drop(second);
+        assert!(mask.exists(), "the third launch still masks it");
+        drop(third);
+        assert!(!mask.exists());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn placeholder_prepare_survives_losing_the_race_to_create() {
+        let (base, paths, mask) = project_with_policy("placeholder-race");
+        // Another launch made it first, and has already removed it again.
+        let mut calls = 0;
+        let own = LegacyMaskPlaceholder::prepare_with(&paths, |path| {
+            calls += 1;
+            match calls {
+                1..=15 => Err(std::io::ErrorKind::AlreadyExists.into()),
+                _ => OpenOptions::new()
+                    .create_new(true)
+                    .read(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(path),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 16);
+        assert!(mask.exists());
+        drop(own);
+        assert!(!mask.exists());
+
+        // A dangling symlink is nobody's placeholder: refused, not followed.
+        std::os::unix::fs::symlink(base.join("nowhere"), &mask).unwrap();
+        let error = LegacyMaskPlaceholder::prepare(&paths).err().unwrap();
+        assert!(error.contains("Cannot create"), "{error}");
+        assert!(!base.join("nowhere").exists());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_file_that_is_no_placeholder_is_never_removed() {
+        let (base, paths, mask) = project_with_policy("placeholder-foreign");
+        for (text, mode) in [("no_gpu = true\n", 0o600), ("", 0o644)] {
+            fs::write(&mask, text).unwrap();
+            fs::set_permissions(&mask, fs::Permissions::from_mode(mode))
+                .unwrap();
+            drop(LegacyMaskPlaceholder::prepare(&paths).unwrap());
+            assert_eq!(fs::read_to_string(&mask).unwrap(), text);
+            fs::remove_file(&mask).unwrap();
+        }
+        // A hardlinked empty 0600 file (`nlink > 1`) is also not our
+        // single-path placeholder and must not be unlinked.
+        let sibling = base.join("hardlinked-empty");
+        fs::write(&sibling, "").unwrap();
+        fs::set_permissions(&sibling, fs::Permissions::from_mode(0o600))
+            .unwrap();
+        fs::hard_link(&sibling, &mask).unwrap();
+        drop(LegacyMaskPlaceholder::prepare(&paths).unwrap());
+        assert!(mask.exists());
+        fs::remove_file(&mask).unwrap();
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn migration_leaves_the_placeholder_of_a_running_launch() {
+        let (base, paths, mask) = project_with_policy("placeholder-migration");
+        let running = LegacyMaskPlaceholder::prepare(&paths).unwrap();
+        let mut notices = Vec::new();
+        migrate_project(&paths, &mut notices).unwrap();
+        assert!(mask.exists());
+        assert!(notices.is_empty());
+        drop(running);
+        assert!(!mask.exists());
         let _ = fs::remove_dir_all(base);
     }
 
@@ -3867,6 +4368,27 @@ mod tests {
     }
 
     #[test]
+    fn linked_global_config_cannot_live_in_resolved_policy_checkout() {
+        let f = repo_root_fixture("cs-linked-global-policy-root");
+        let worktree =
+            store_paths_at(&f.fixture.project_dir, &f.store, &f.home)
+                .with_project_strategy(ProjectStrategy::RepoRoot)
+                .unwrap();
+        assert_eq!(worktree.policy_root(), f.main);
+        let _lock = worktree.prepare().unwrap();
+        let target = f.main.join("dotfiles.toml");
+        fs::write(&target, "project_strategy = \"repo-root\"\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))
+            .unwrap();
+        std::os::unix::fs::symlink(&target, &worktree.global).unwrap();
+        assert!(
+            load_global(&worktree)
+                .unwrap_err()
+                .contains("outside the project, policy checkout")
+        );
+    }
+
+    #[test]
     fn external_policy_check_fails_closed_on_unreadable_strategy() {
         let f = repo_root_fixture("cs-external-policy-bad-global");
         let worktree =
@@ -3901,5 +4423,51 @@ mod tests {
         );
         assert!(!worktree.project.is_file());
         assert!(paths_have_external_policy(worktree));
+    }
+
+    #[test]
+    fn validate_project_dir_refuses_root_home_ancestors_and_system_roots() {
+        let roots = vec![
+            PathBuf::from("/proc"),
+            PathBuf::from("/dev"),
+            PathBuf::from("/private/tmp"),
+            PathBuf::from("/private/var"),
+            PathBuf::from("/usr"),
+        ];
+        let home = Path::new("/Users/alice");
+
+        for refused in [
+            Path::new("/"),
+            Path::new("/Users"),
+            Path::new("/Users/alice"),
+            Path::new("/proc"),
+            Path::new("/dev"),
+            Path::new("/private"),
+            Path::new("/private/tmp"),
+            Path::new("/private/var"),
+            Path::new("/usr"),
+        ] {
+            assert!(
+                validate_project_dir_with(refused, Some(home), &roots).is_err(),
+                "{} should be refused as project_dir",
+                refused.display()
+            );
+        }
+
+        for allowed in [
+            Path::new("/Users/alice/Projects/app"),
+            Path::new("/Users/bob/Projects/app"),
+            Path::new("/private/tmp/scratch-project"),
+            Path::new("/private/var/folders/ab/cd/T/work"),
+            Path::new("/usr/local/src/project"),
+            Path::new("/mnt/data/Projects/ai-jail"),
+        ] {
+            assert_eq!(
+                validate_project_dir_with(allowed, Some(home), &roots),
+                Ok(()),
+                "{} should be allowed as project_dir",
+                allowed.display()
+            );
+        }
     }
 }

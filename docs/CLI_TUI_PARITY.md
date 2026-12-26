@@ -17,7 +17,9 @@ or integration rather than saved sandbox authority.
 - Dependency tooling: `--toolchains`, `--no-toolchains`
 - GitHub authority: `--github`, `--no-github`
 - Host container engine: `--docker`, `--no-docker`
-- Network posture: `--network`, `--no-network`
+- Network posture: `--network`, `--no-network`. A one-run unrestricted
+  override leaves the saved model API selection intact. The effective-access
+  review shows the unrestricted launch as OPEN.
 - macOS broad loopback: `--allow-loopback-connect`,
   `--no-allow-loopback-connect`
 - Environment names: `--env`
@@ -27,7 +29,7 @@ or integration rather than saved sandbox authority.
   `--request-file`
 - Additional capabilities screen:
   - Isolation posture: `--private-home`, `--no-private-home`, `--lockdown`,
-    `--no-lockdown`
+    `--no-lockdown`, `--protect-git-metadata`, `--no-protect-git-metadata`
   - Host services/devices: `--systemd-user`, `--no-systemd-user`, `--gpu`,
     `--no-gpu`, `--tailscale`, `--no-tailscale`, `--display`, `--no-display`,
     `--audio`, `--no-audio`, `--kvm`, `--no-kvm`, `--x11`, `--no-x11`,
@@ -71,7 +73,9 @@ or integration rather than saved sandbox authority.
   limit name; every effective limit, its source and the CPU grace are shown
   by `--dry-run` as `rlimit name=… soft=… hard=… source=…`)
 - Filtered egress policy: `--allow-host`, `--allow-private-host`,
-  `--prompt-hosts`, `--no-prompt-hosts`
+  `--prompt-hosts`, `--no-prompt-hosts`. Both host flags accept
+  `HOST[:PORT]`. The effective-access review and CLI preview preserve the
+  port in each entry.
 - Port bridges: `--forward-port`, `--publish-port`
 - Environment/secret sources: `--env-from-file`, `--secret`
 - Harness-specific path override: `--claude-dir`

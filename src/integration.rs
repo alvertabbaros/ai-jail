@@ -73,6 +73,17 @@ pub(crate) struct Capabilities {
     request_kinds: &'static [&'static str],
     features: Features,
     exit_codes: ExitCodes,
+    /// Names `--harness` recognizes. Absent on older versions (unknown).
+    /// Recognition only: readiness and grants come from `status --json`.
+    harnesses: Vec<HarnessEntry>,
+    /// Open-ended prefixes (`kimi*`) also accepted by `--harness` as-is.
+    harness_name_prefixes: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+struct HarnessEntry {
+    name: &'static str,
+    aliases: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -183,6 +194,11 @@ impl Capabilities {
                 blocked: EXIT_BLOCKED,
                 backend_unavailable: EXIT_BACKEND_UNAVAILABLE,
             },
+            harnesses: crate::command::harness_inventory()
+                .into_iter()
+                .map(|(name, aliases)| HarnessEntry { name, aliases })
+                .collect(),
+            harness_name_prefixes: crate::command::HARNESS_NAME_PREFIXES,
         }
     }
 }
@@ -239,6 +255,9 @@ impl StatusReport {
             } else {
                 restricted.push(name.into());
             }
+        }
+        if config.protect_git_metadata_enabled() {
+            restricted.push("git_metadata_write_protected".into());
         }
         let pending = requests
             .pending(approved)
@@ -334,6 +353,31 @@ impl RequestSet {
                 continue;
             }
             let approval = &request.approval;
+            if matches!(approval.kind.as_str(), "host" | "private_host")
+                && let Some(port) = approval.port
+                && config.network != Some(true)
+            {
+                let target = if approval.kind == "private_host" {
+                    &mut config.allow_private_hosts
+                } else {
+                    &mut config.allow_hosts
+                };
+                // Profiles saved before port-scoped allow_hosts persisted a
+                // bare host alongside the port-carrying RequestApproval;
+                // ensure the approved port remains reachable at runtime.
+                if crate::proxy::allowlist_matches(target, &approval.value)
+                    && !crate::proxy::allowlist_permits(
+                        target,
+                        &approval.value,
+                        port,
+                    )
+                {
+                    let entry = crate::onboarding::wrapper_host_entry(approval);
+                    if !target.contains(&entry) {
+                        target.push(entry);
+                    }
+                }
+            }
             if approval.kind == "secret" {
                 if !config.env_pass.iter().any(|entry| {
                     entry == &approval.value
@@ -641,10 +685,29 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_json_lists_harness_inventory() {
+        let json = serde_json::to_value(Capabilities::current()).unwrap();
+        let list = json["harnesses"].as_array().unwrap();
+        let expected: Vec<_> = crate::command::harness_inventory()
+            .into_iter()
+            .map(|(name, aliases)| {
+                serde_json::json!({"name": name, "aliases": aliases})
+            })
+            .collect();
+        assert_eq!(list, &expected);
+        assert_eq!(
+            json["harness_name_prefixes"],
+            serde_json::json!(crate::command::HARNESS_NAME_PREFIXES)
+        );
+        assert_eq!(json["schema_version"], SCHEMA_VERSION);
+    }
+
+    #[test]
     fn documentation_tracks_the_v1_machine_contract() {
         let guide = include_str!("../docs/WRAPPER_INTEGRATION.md");
         for required in [
             "ai-jail capabilities --json",
+            "harness_name_prefixes",
             "--harness",
             "--request-file",
             "status --json",
@@ -657,7 +720,7 @@ mod tests {
             "backend_unavailable",
             "`--no-save-config` suppresses profile and project-constraint auto-save",
             "A request is never a grant",
-            "authorizes the named host on any requested TCP port",
+            "authorizes that host on that TCP port alone",
             "private host is OPEN",
             "The real value is not put in",
         ] {
@@ -666,5 +729,38 @@ mod tests {
                 "missing contract text: {required}"
             );
         }
+    }
+
+    #[test]
+    fn legacy_bare_host_profile_preserves_approved_wrapper_port_at_runtime() {
+        let approval = RequestApproval {
+            requester: "ai-memory".into(),
+            kind: "private_host".into(),
+            value: "192.168.0.90".into(),
+            host: None,
+            writable: None,
+            port: Some(49374),
+        };
+        let set = RequestSet {
+            items: vec![WrapperRequest {
+                approval: approval.clone(),
+                reason: "memory server".into(),
+            }],
+        };
+        let mut config = crate::config::Config {
+            allow_private_hosts: vec!["192.168.0.90".into()],
+            ..crate::config::Config::default()
+        };
+        set.apply_approved_runtime(&[approval], &mut config);
+        assert!(crate::proxy::allowlist_permits(
+            &config.allow_private_hosts,
+            "192.168.0.90",
+            49374
+        ));
+        assert!(!crate::proxy::allowlist_permits(
+            &config.allow_private_hosts,
+            "192.168.0.90",
+            22
+        ));
     }
 }

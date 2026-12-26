@@ -23,16 +23,13 @@
 //! Mode 2031 support probes and light/dark notifications;
 //! `--terminal-passthrough` restores raw TUI terminal behavior.
 
-use std::{
-    os::unix::io::{AsRawFd, BorrowedFd, OwnedFd},
-    sync::atomic::{AtomicBool, AtomicI32, Ordering},
-    time::{Duration, Instant},
-};
-
-use nix::{
-    poll::{PollFd, PollFlags, PollTimeout, poll},
-    sys::termios::{self, SetArg, Termios},
-};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::sys::signal::{self, Signal};
+use nix::sys::termios::{self, SetArg, Termios};
+use nix::unistd::Pid;
+use std::os::unix::io::{AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 /// Stored master raw FD for async-signal-safe resize from SIGWINCH.
 static MASTER_FD: AtomicI32 = AtomicI32::new(-1);
@@ -122,20 +119,87 @@ fn restore_mode(saved: &Termios) {
     let _ = termios::tcsetattr(&stdin, SetArg::TCSANOW, saved);
 }
 
-struct RawModeGuard(Option<Termios>);
+/// Consume a stop notification without reaping an exited child.
+fn take_child_stop(pid: Pid) -> bool {
+    if pid.as_raw() <= 0 {
+        return false;
+    }
+    // SAFETY: zeroed fields are valid for this libc struct and give
+    // WNOHANG calls without an event a distinguishable initial state.
+    let mut info: nix::libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: info is writable for the duration of the waitid call.
+    let ret = unsafe {
+        nix::libc::waitid(
+            nix::libc::P_PID,
+            pid.as_raw() as nix::libc::id_t,
+            &mut info,
+            nix::libc::WSTOPPED | nix::libc::WNOHANG,
+        )
+    };
+    // SAFETY: CLD_STOPPED selects the child status fields of siginfo_t.
+    ret == 0
+        && info.si_code == nix::libc::CLD_STOPPED
+        && unsafe { info.si_pid() } == pid.as_raw()
+}
+
+fn owns_foreground_terminal() -> nix::Result<bool> {
+    let group = nix::unistd::getpgrp();
+    Ok(nix::unistd::tcgetpgrp(std::io::stdin())? == group
+        && nix::unistd::tcgetpgrp(std::io::stdout())? == group)
+}
+
+fn is_foreground_shell_job() -> bool {
+    let group = nix::unistd::getpgrp();
+    let parent = nix::unistd::getppid();
+    // Restrict handoff to a job we lead, with a supervising shell in the
+    // same session outside our group. A waiting wrapper that owns the job
+    // would hide a self-stop from its shell.
+    group == nix::unistd::getpid()
+        && owns_foreground_terminal() == Ok(true)
+        && nix::unistd::getsid(None)
+            .is_ok_and(|sid| nix::unistd::getsid(Some(parent)) == Ok(sid))
+        && nix::unistd::getpgid(Some(parent)).is_ok_and(|pgrp| pgrp != group)
+}
+
+struct RawModeGuard {
+    saved: Termios,
+    active: bool,
+}
 
 impl RawModeGuard {
     fn new(saved: Termios) -> Self {
-        Self(Some(saved))
+        Self {
+            saved,
+            active: true,
+        }
+    }
+
+    fn pause(&mut self) -> nix::Result<()> {
+        termios::tcsetattr(std::io::stdin(), SetArg::TCSANOW, &self.saved)?;
+        self.active = false;
+        Ok(())
+    }
+
+    fn resume(&mut self) -> nix::Result<()> {
+        let mut raw = self.saved.clone();
+        termios::cfmakeraw(&mut raw);
+        termios::tcsetattr(std::io::stdin(), SetArg::TCSANOW, &raw)?;
+        self.active = true;
+        Ok(())
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        if let Some(saved) = self.0.take() {
-            restore_mode(&saved);
+        if self.active {
+            restore_mode(&self.saved);
         }
     }
+}
+
+struct InteractiveChild<'a> {
+    pid: Pid,
+    terminal: &'a mut RawModeGuard,
 }
 
 fn set_initial_size(fd: &OwnedFd, rows: u16, cols: u16) {
@@ -274,7 +338,10 @@ impl<'a> IoLoop<'a> {
             init_rows,
             init_cols,
             resize_redraw_key,
-            osc: OscForwarder::new(terminal_passthrough, terminal_appearance),
+            osc: OscForwarder::new(
+                terminal_passthrough,
+                terminal_appearance && !terminal_passthrough,
+            ),
             terminal_passthrough,
             appearance: TerminalAppearance::new(
                 terminal_appearance && !terminal_passthrough,
@@ -405,13 +472,17 @@ impl<'a> IoLoop<'a> {
         }
 
         // Forward CSI control/query sequences that vt100 silently
-        // drops (kitty keyboard protocol, Device Attributes, XTVERSION
-        // capability queries). Only needed on alt screen paths — the
-        // primary screen uses raw pass-through anyway.
-        if (now_alt || now_alt != self.was_alt_screen)
-            && self.terminal_passthrough
-        {
-            forward_terminal_queries(self.stdout, buf);
+        // drops on alt screen paths, where the chunk is re-rendered
+        // instead of passed through. Queries and the kitty keyboard
+        // protocol need passthrough; xterm key-modifier resources
+        // (modifyOtherKeys) carry no reply and the primary filter keeps
+        // them, so they are forwarded either way (#301).
+        if now_alt || now_alt != self.was_alt_screen {
+            let passthrough = self.terminal_passthrough;
+            forward_csi_matching(self.stdout, buf, |b, prefix| {
+                (passthrough && csi_final_forwardable(b, prefix))
+                    || csi_sets_key_modifiers(b, prefix)
+            });
         }
 
         // Observe OSC sequences on both screens so session titles are
@@ -577,6 +648,41 @@ impl<'a> IoLoop<'a> {
     }
 }
 
+fn suspend_with_child(
+    child: &mut InteractiveChild<'_>,
+    state: &mut IoLoop<'_>,
+) -> nix::Result<bool> {
+    child.terminal.pause()?;
+    if state.appearance.mode_enabled {
+        write_all_raw(state.stdout, b"\x1b[?2031l");
+    }
+    crate::output::terminal_reset();
+
+    // Stop only our process. With a direct foreground shell job, this is
+    // sufficient for the shell to reclaim the terminal.
+    signal::raise(Signal::SIGTSTP)?;
+
+    // If resumed with bg, leave terminal modes and input with the shell
+    // until it brings this job to the foreground. An interrupted launch
+    // must still continue its child long enough to receive the signal.
+    while !owns_foreground_terminal()? {
+        if crate::signals::cancellation_signal().is_some() {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child.terminal.resume()?;
+    if state.parser.screen().alternate_screen() {
+        write_all_raw(state.stdout, b"\x1b[?1049h");
+    }
+    if state.appearance.mode_enabled {
+        write_all_raw(state.stdout, b"\x1b[?2031h");
+    }
+    set_sigwinch_pending();
+    state.handle_sigwinch();
+    Ok(true)
+}
+
 fn io_loop(
     master: &OwnedFd,
     dimensions: (u16, u16),
@@ -584,8 +690,9 @@ fn io_loop(
     terminal_passthrough: bool,
     terminal_appearance: bool,
     status_bar: bool,
-    stdin_is_tty: bool,
+    mut interactive_child: Option<InteractiveChild<'_>>,
 ) {
+    let stdin_is_tty = interactive_child.is_some();
     let stdin_fd = std::io::stdin().as_raw_fd();
     let master_raw = master.as_raw_fd();
     let stdin_bfd = unsafe { BorrowedFd::borrow_raw(stdin_fd) };
@@ -613,6 +720,37 @@ fn io_loop(
         fds.push(PollFd::new(stdin_bfd, PollFlags::POLLIN));
     }
     loop {
+        if let Some(child) = &mut interactive_child
+            && take_child_stop(child.pid)
+        {
+            let handoff = if is_foreground_shell_job() {
+                suspend_with_child(child, &mut state)
+            } else {
+                if owns_foreground_terminal() == Ok(true) {
+                    crate::output::warn(
+                        "Resuming the stopped command because this launch does not own its shell job. Run ai-jail directly to use fg.",
+                    );
+                }
+                Ok(true)
+            };
+            // The stop was observed on our direct, unreaped child. No
+            // process group or other PID receives the continuation.
+            let _ = signal::kill(child.pid, Signal::SIGCONT);
+            match handoff {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    if owns_foreground_terminal() == Ok(true) {
+                        crate::output::warn(&format!(
+                            "PTY job control: {error}"
+                        ));
+                    }
+                    if !child.terminal.active {
+                        return;
+                    }
+                }
+            }
+        }
         state.handle_sigwinch();
         state.refresh_session_label();
         state.flush_input_escape();
@@ -724,6 +862,16 @@ fn csi_final_forwardable(final_b: u8, prefix: Option<u8>) -> bool {
         b'q' => prefix == Some(b'>'),
         _ => false,
     }
+}
+
+/// xterm XTMODKEYS: `CSI > Pp ; Pv m` sets a key-modifier resource such
+/// as modifyOtherKeys (`CSI > 4 ; 2 m`), and `CSI > Pp m` resets it. The
+/// `>` prefix tells it apart from SGR. It only sets a mode and draws no
+/// reply. vt100 swallows it on the alt screen, so a child that enables
+/// modifyOtherKeys and then resets it there would leave the host terminal
+/// sending extended key encodings (`;5;100~` for Ctrl+D) after exit.
+fn csi_sets_key_modifiers(final_b: u8, prefix: Option<u8>) -> bool {
+    final_b == b'm' && prefix == Some(b'>')
 }
 
 /// Parser state for a `CSI 6 n` cursor-position request in child output.
@@ -1029,13 +1177,18 @@ fn host_answers_cursor_request(
 
 /// Scan child output for CSI control/query sequences that vt100 does
 /// not re-emit through `state_diff()` / `state_formatted()` and forward
-/// them verbatim to the real terminal. Covers the kitty keyboard
-/// protocol and terminal capability queries (Device Attributes,
-/// XTVERSION). See [`csi_final_forwardable`] for the exact set.
+/// the complete 7-bit ones whose final byte and private prefix satisfy
+/// `forward` verbatim to the real terminal: the kitty keyboard protocol
+/// and capability queries ([`csi_final_forwardable`]) and xterm
+/// key-modifier resources ([`csi_sets_key_modifiers`]).
 ///
 /// Only needed on the alt screen — the primary screen uses raw
-/// pass-through, which carries these natively.
-fn forward_terminal_queries(fd: i32, data: &[u8]) {
+/// pass-through or the primary filter, which carry these natively.
+fn forward_csi_matching(
+    fd: i32,
+    data: &[u8],
+    forward: impl Fn(u8, Option<u8>) -> bool,
+) {
     // Tiny state machine:  0=ground  1=ESC  2=CSI-start  3=params
     let mut st: u8 = 0;
     let mut start: usize = 0;
@@ -1062,7 +1215,7 @@ fn forward_terminal_queries(fd: i32, data: &[u8]) {
                     prefix = Some(b);
                     st = 3;
                 } else if (0x40..=0x7e).contains(&b) {
-                    if csi_final_forwardable(b, prefix) {
+                    if forward(b, prefix) {
                         write_all_raw(fd, &data[start..=i]);
                     }
                     st = 0;
@@ -1073,7 +1226,7 @@ fn forward_terminal_queries(fd: i32, data: &[u8]) {
             3 => {
                 if (0x40..=0x7e).contains(&b) {
                     // Final byte
-                    if csi_final_forwardable(b, prefix) {
+                    if forward(b, prefix) {
                         write_all_raw(fd, &data[start..=i]);
                     }
                     st = 0;
@@ -1792,7 +1945,7 @@ enum OscState {
 ///
 /// State persists across reads on purpose: a base64 OSC 52 selection
 /// can easily exceed a single 8 KiB read, so a stateless per-read scan
-/// (like [`forward_terminal_queries`]) would miss split sequences.
+/// (like [`forward_csi_matching`]) would miss split sequences.
 ///
 /// Without `--terminal-passthrough` window titles are rebuilt by
 /// [`OscForwarder::sanitized_title`]. `--terminal-appearance` additionally
@@ -1814,7 +1967,10 @@ impl OscForwarder {
             state: OscState::Ground,
             buf: Vec::new(),
             passthrough,
-            appearance,
+            // Passthrough is the broader opt-in; keeping the narrow DCS
+            // appearance filter active alongside it swallows tmux-wrapped
+            // OSC 52 clipboard writes on the alternate screen (#274).
+            appearance: appearance && !passthrough,
             appearance_query_sent: false,
             forward_current: false,
         }
@@ -2170,7 +2326,7 @@ fn run_with_passthrough(
     // Only interactive stdin needs raw mode. A pipe/file stays inherited by
     // the child, including its natural EOF, while output still uses the PTY.
     let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let raw_mode_guard = if stdin_is_tty {
+    let mut raw_mode_guard = if stdin_is_tty {
         Some(RawModeGuard::new(enter_raw_mode()?))
     } else {
         None
@@ -2221,7 +2377,10 @@ fn run_with_passthrough(
         terminal_passthrough,
         terminal_appearance,
         status_bar,
-        stdin_is_tty,
+        raw_mode_guard.as_mut().map(|terminal| InteractiveChild {
+            pid: Pid::from_raw(pid),
+            terminal,
+        }),
     );
 
     // Clean up
@@ -2257,6 +2416,212 @@ fn real_term_size() -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
+    /// Start `script` under `sh` and wait until `take_child_stop` reports a
+    /// stop or two seconds pass.
+    fn wait_for_stop(child: &std::process::Child) -> bool {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if super::take_child_stop(nix::unistd::Pid::from_raw(
+                child.id() as i32
+            )) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn take_child_stop_sees_a_self_stopped_child_once() {
+        // A TUI's Ctrl-Z stops the child with SIGSTOP; SIGTSTP would be
+        // discarded because the child's process group is orphaned.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; exit 7"])
+            .spawn()
+            .unwrap();
+        assert!(wait_for_stop(&child), "stop not reported");
+        assert!(
+            !super::take_child_stop(nix::unistd::Pid::from_raw(
+                child.id() as i32
+            )),
+            "one stop must be reported once"
+        );
+        unsafe {
+            nix::libc::kill(child.id() as i32, nix::libc::SIGCONT);
+        }
+        // The stop check never reaps, so the real exit status survives.
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn take_child_stop_never_reaps_an_exited_child() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .unwrap();
+        assert!(!wait_for_stop(&child), "exit reported as a stop");
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    #[test]
+    #[ignore = "standalone subprocess for PTY job-control tests"]
+    fn foreground_job_fixture() {
+        use super::*;
+
+        if std::env::var_os("PTY_TEST_BINARY").is_none() {
+            return;
+        }
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf 'PTY_CHILD_READY\\n'; IFS= read -r input; \
+                 kill -STOP $$; printf 'PTY_CHILD_RESUMED:%s\\n' \"$input\"; exit 7",
+            ])
+            .stdin(pty.slave.try_clone().unwrap())
+            .stdout(pty.slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        drop(pty.slave);
+        let mut mode = RawModeGuard::new(enter_raw_mode().unwrap());
+        io_loop(
+            &pty.master,
+            (24, 80),
+            None,
+            false,
+            false,
+            false,
+            Some(InteractiveChild {
+                pid: Pid::from_raw(child.id() as i32),
+                terminal: &mut mode,
+            }),
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    fn check_foreground_job(direct: bool) {
+        use nix::poll::{PollFd, PollFlags, poll};
+        use nix::sys::termios::{LocalFlags, tcgetattr};
+        use std::io::{Read, Write};
+        use std::os::fd::AsFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command};
+        use std::time::{Duration, Instant};
+
+        struct Shell(Child);
+        impl Drop for Shell {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-i")
+            .env_clear()
+            .env("TERM", "xterm")
+            .env("LC_ALL", "C")
+            .env("PS1", "PTY_DRIVER> ")
+            .env("PTY_TEST_BINARY", std::env::current_exe().unwrap())
+            .stdin(pty.slave.try_clone().unwrap())
+            .stdout(pty.slave.try_clone().unwrap())
+            .stderr(pty.slave);
+        // SAFETY: the forked child only creates a session and acquires
+        // its own fixture terminal before exec.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid()?;
+                if nix::libc::ioctl(
+                    nix::libc::STDIN_FILENO,
+                    nix::libc::TIOCSCTTY as _,
+                    0,
+                ) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let _shell = Shell(command.spawn().unwrap());
+        let mut terminal = std::fs::File::from(pty.master);
+        let saved = tcgetattr(&terminal).unwrap();
+        let read_until = |terminal: &mut std::fs::File, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut transcript = Vec::new();
+            let mut bytes = [0; 4096];
+            while Instant::now() < deadline {
+                let mut fds =
+                    [PollFd::new(terminal.as_fd(), PollFlags::POLLIN)];
+                if poll(&mut fds, 100_u16).unwrap() == 0 {
+                    continue;
+                }
+                let count = terminal.read(&mut bytes).unwrap();
+                transcript.extend_from_slice(&bytes[..count]);
+                if transcript
+                    .windows(expected.len())
+                    .any(|w| w == expected.as_bytes())
+                {
+                    return;
+                }
+            }
+            panic!(
+                "expected {expected:?}, got {:?}",
+                String::from_utf8_lossy(&transcript)
+            );
+        };
+        read_until(&mut terminal, "PTY_DRIVER> ");
+        let command = if direct {
+            "\"$PTY_TEST_BINARY\" --ignored --exact pty::tests::foreground_job_fixture --nocapture\n"
+        } else {
+            "sh -c '\"$PTY_TEST_BINARY\" --ignored --exact pty::tests::foreground_job_fixture --nocapture; :'\n"
+        };
+        terminal.write_all(command.as_bytes()).unwrap();
+        read_until(&mut terminal, "PTY_CHILD_READY");
+        assert!(
+            !tcgetattr(&terminal)
+                .unwrap()
+                .local_flags
+                .contains(LocalFlags::ISIG)
+        );
+
+        terminal.write_all(b"pause\n").unwrap();
+        if !direct {
+            read_until(&mut terminal, "PTY_CHILD_RESUMED:pause");
+            return;
+        }
+        read_until(&mut terminal, "PTY_DRIVER> ");
+        // The shell's line editor can change ECHO and ICANON while waiting
+        // for input. ISIG distinguishes its input mode from proxy raw mode.
+        let mode_bits = LocalFlags::ISIG;
+        assert_eq!(
+            tcgetattr(&terminal).unwrap().local_flags & mode_bits,
+            saved.local_flags & mode_bits
+        );
+
+        terminal.write_all(b"bg\n").unwrap();
+        read_until(&mut terminal, "PTY_DRIVER> ");
+        assert_eq!(
+            tcgetattr(&terminal).unwrap().local_flags & mode_bits,
+            saved.local_flags & mode_bits
+        );
+
+        terminal.write_all(b"fg\n").unwrap();
+        read_until(&mut terminal, "PTY_CHILD_RESUMED:pause");
+    }
+
+    #[test]
+    fn foreground_job_returns_terminal_to_shell() {
+        check_foreground_job(true);
+    }
+
+    #[test]
+    fn waiting_wrapper_resumes_child_without_suspending_the_shell_job() {
+        check_foreground_job(false);
+    }
+
     #[test]
     fn vt100_screen_tracks_content() {
         let mut parser = vt100::Parser::new(24, 80, 0);
@@ -2373,13 +2738,13 @@ mod tests {
         assert!(!parser.screen().hide_cursor());
     }
 
+    use super::ends_at_ground_state;
+    use super::{csi_final_forwardable, forward_csi_matching};
     use std::os::unix::io::AsRawFd;
-
-    use super::{ends_at_ground_state, forward_terminal_queries};
 
     fn capture_kbd_forward(data: &[u8]) -> Vec<u8> {
         let (r, w) = nix::unistd::pipe().unwrap();
-        forward_terminal_queries(w.as_raw_fd(), data);
+        forward_csi_matching(w.as_raw_fd(), data, csi_final_forwardable);
         drop(w);
         let mut out = vec![0u8; 256];
         let n = nix::unistd::read(r.as_raw_fd(), &mut out).unwrap_or(0);
@@ -2390,7 +2755,7 @@ mod tests {
     fn capture_kbd_forward_enabled(data: &[u8], enabled: bool) -> Vec<u8> {
         let (r, w) = nix::unistd::pipe().unwrap();
         if enabled {
-            forward_terminal_queries(w.as_raw_fd(), data);
+            forward_csi_matching(w.as_raw_fd(), data, csi_final_forwardable);
         }
         drop(w);
         let mut out = vec![0u8; 256];
@@ -2751,6 +3116,55 @@ mod tests {
         rendered_appearance(passthrough, false, &[chunk])
     }
 
+    fn count(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .filter(|w| *w == needle)
+            .count()
+    }
+
+    #[test]
+    fn modify_other_keys_reset_on_the_alt_screen_reaches_the_terminal() {
+        // #301: Claude Code enables modifyOtherKeys on the primary screen
+        // and resets it on the alt screen. The reset must reach the host
+        // with or without passthrough, or tmux stays in `Ext 2`.
+        for passthrough in [false, true] {
+            let out = rendered_appearance(
+                passthrough,
+                false,
+                &[b"\x1b[>4;2m", b"\x1b[?1049h", b"\x1b[>4m", b"\x1b[?1049l"],
+            );
+            assert_eq!(count(&out, b"\x1b[>4;2m"), 1, "{out:?}");
+            assert_eq!(count(&out, b"\x1b[>4m"), 1, "{out:?}");
+            let set = out.windows(7).position(|w| w == b"\x1b[>4;2m");
+            let reset = out.windows(5).position(|w| w == b"\x1b[>4m");
+            assert!(set < reset, "reset must follow the set: {out:?}");
+        }
+        // The same reset inside the chunk that leaves the alt screen.
+        let out = rendered_appearance(
+            false,
+            false,
+            &[b"\x1b[?1049h\x1b[>4;2m", b"\x1b[>4m\x1b[?1049l"],
+        );
+        assert_eq!(count(&out, b"\x1b[>4;2m"), 1, "{out:?}");
+        assert_eq!(count(&out, b"\x1b[>4m"), 1, "{out:?}");
+    }
+
+    #[test]
+    fn alt_screen_forwarding_keeps_queries_behind_passthrough() {
+        // Only the reply-less key-modifier resource is forwarded without
+        // passthrough: the kitty protocol and capability queries are not.
+        let out = rendered_appearance(
+            false,
+            false,
+            &[b"\x1b[?1049h", b"\x1b[>1u\x1b[>q\x1b[c\x1b[>4;1m"],
+        );
+        for seq in [&b"\x1b[>1u"[..], b"\x1b[>q", b"\x1b[c"] {
+            assert_eq!(count(&out, seq), 0, "{seq:?} leaked: {out:?}");
+        }
+        assert_eq!(count(&out, b"\x1b[>4;1m"), 1, "{out:?}");
+    }
+
     #[test]
     fn alt_screen_transition_restores_input_modes_on_the_outer_terminal() {
         // omp's picker enables mouse tracking inside the alternate screen and
@@ -3078,6 +3492,38 @@ mod tests {
         assert!(
             !out.windows(4).any(|w| w == b"11;?" || w == b"52;c"),
             "{out:?}"
+        );
+    }
+
+    #[test]
+    fn passthrough_with_appearance_does_not_drop_tmux_wrapped_osc52() {
+        // Regression for #274: enabling terminal_appearance alongside
+        // terminal_passthrough must not activate the narrow DCS filter that
+        // drops tmux-wrapped OSC 52 clipboard writes on the alt screen.
+        let tmux_osc52 = b"\x1bPtmux;\x1b\x1b]52;c;ZGF0YQ==\x07\x1b\\";
+        let expected_osc52 = b"\x1b]52;c;ZGF0YQ==\x07";
+
+        let alt_both = rendered_appearance(
+            true,
+            true,
+            &[b"\x1b[?1049h", &tmux_osc52[..11], &tmux_osc52[11..]],
+        );
+        assert!(
+            alt_both
+                .windows(expected_osc52.len())
+                .any(|w| w == expected_osc52),
+            "alt-screen passthrough+appearance dropped tmux OSC 52: {alt_both:?}"
+        );
+
+        let primary_both = rendered_appearance(true, true, &[tmux_osc52]);
+        assert_eq!(primary_both, tmux_osc52);
+
+        // Negative control: appearance alone still blocks OSC 52.
+        let appearance_only =
+            rendered_appearance(false, true, &[b"\x1b[?1049h", tmux_osc52]);
+        assert!(
+            !appearance_only.windows(4).any(|w| w == b"52;c"),
+            "{appearance_only:?}"
         );
     }
 

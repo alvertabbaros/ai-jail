@@ -174,6 +174,15 @@ fn host_has_display() -> bool {
         .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
 }
 
+fn validate_secret_egress(config: &config::Config) -> Result<(), String> {
+    if !config.secret_hosts.is_empty()
+        && config.network_mode() != config::NetworkMode::Filtered
+    {
+        return Err("--secret requires filtered egress (--allow-host); CONNECT tunnels stay opaque".into());
+    }
+    Ok(())
+}
+
 /// Phantom credentials (issue #135): validate every `secret_hosts`
 /// binding and rewrite the bound `env_pass` entries to placeholders,
 /// moving the real values into supervisor-side `SecretBinding`s for the
@@ -190,12 +199,7 @@ fn host_has_display() -> bool {
 fn prepare_secrets(
     config: &mut config::Config,
 ) -> Result<Vec<secret::SecretBinding>, String> {
-    if config.secret_hosts.is_empty() {
-        return Ok(Vec::new());
-    }
-    if config.network_mode() != config::NetworkMode::Filtered {
-        return Err("--secret requires filtered egress (--allow-host); CONNECT tunnels stay opaque".into());
-    }
+    validate_secret_egress(config)?;
     let bindings_spec: Vec<(String, String)> =
         config.secret_hosts.clone().into_iter().collect();
     let mut bindings = Vec::new();
@@ -324,8 +328,14 @@ fn validate_network_flags(config: &config::Config) -> Result<(), String> {
     if !config.allow_tcp_ports().is_empty() {
         return Err("--allow-tcp-port is disabled (UDP cannot be isolated); use --allow-host for filtered egress instead".into());
     }
-    if config.network_enabled() && config.has_filtered_hosts() {
-        return Err("--network and --allow-host/--allow-private-host are mutually exclusive: filtered egress and unrestricted network cannot be combined".into());
+    proxy::validate_allowlist(config.allow_hosts())?;
+    proxy::validate_allowlist(config.allow_private_hosts())?;
+    if config.network_enabled() {
+        if config.has_filtered_hosts() {
+            return Err("--network and --allow-host/--allow-private-host are mutually exclusive: filtered egress and unrestricted network cannot be combined".into());
+        }
+        // Automatic hosts cannot make unrestricted network filtered.
+        validate_secret_egress(config)?;
     }
     if config.browser_profile().is_some() && config.has_filtered_hosts() {
         return Err("--browser and --allow-host/--allow-private-host cannot be combined: browsers need real DNS and many domains".into());
@@ -514,6 +524,62 @@ fn audit_home() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// Per Claude Code's 2.1.347 changelog, setting `CLAUDE_CONFIG_DIR` stops it
+/// loading `~/.claude/CLAUDE.md` and `~/.claude/rules`. Returns a warning when
+/// the host has a global `CLAUDE.md` that `claude_dir` neither is, links to,
+/// nor imports.
+///
+/// The import check is a line-based heuristic: it does not parse Markdown, so
+/// an `@~/.claude/CLAUDE.md` inside a comment or fenced block still counts.
+fn claude_dir_instructions_warning(
+    home: &std::path::Path,
+    claude_dir: &std::path::Path,
+) -> Option<String> {
+    let host_dir = home.join(".claude");
+    let host_file = host_dir.join("CLAUDE.md");
+    if !host_file.is_file() {
+        return None;
+    }
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a == b
+            || matches!(
+                (a.canonicalize(), b.canonicalize()),
+                (Ok(x), Ok(y)) if x == y
+            )
+    };
+    let custom_file = claude_dir.join("CLAUDE.md");
+    if same(&host_dir, claude_dir) || same(&host_file, &custom_file) {
+        return None;
+    }
+    let host_abs = host_file.to_string_lossy().into_owned();
+    let imported = std::fs::read_to_string(&custom_file)
+        .map(|text| {
+            text.lines().any(|line| {
+                line.contains("@~/.claude/CLAUDE.md")
+                    || line.contains(&host_abs)
+            })
+        })
+        .unwrap_or(false);
+    if imported {
+        return None;
+    }
+    let rules = if host_dir.join("rules").exists() {
+        format!(
+            " and link {} to ~/.claude/rules",
+            claude_dir.join("rules").display()
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "--claude-dir sets CLAUDE_CONFIG_DIR; per Claude Code's 2.1.347 \
+         changelog it then skips {}. Add `@~/.claude/CLAUDE.md` to {}{}",
+        host_file.display(),
+        custom_file.display(),
+        rules,
+    ))
+}
+
 fn run_audit_verify(cli: &cli::CliArgs) -> Result<i32, String> {
     let home = audit_home().ok_or("HOME is not set or empty")?;
     let path = home.join(".local/share/ai-jail/history.jsonl");
@@ -577,7 +643,8 @@ fn default_registry_egress_applies(config: &config::Config) -> bool {
         && config.toolchains_enabled()
         && !config.lockdown_enabled()
         && config.network.is_none()
-        && config.browser_profile.is_none()
+        && (config.browser_profile.is_none()
+            || config.browser_profile_disabled())
 }
 
 /// Give a launch of a known API agent (one with a canonical API host in
@@ -597,7 +664,8 @@ fn default_agent_api_egress_applies(config: &config::Config) -> bool {
     !command::default_egress_hosts(&config.command).is_empty()
         && config.network.is_none()
         && !config.lockdown_enabled()
-        && config.browser_profile.is_none()
+        && (config.browser_profile.is_none()
+            || config.browser_profile_disabled())
 }
 
 fn apply_default_egress_hosts(config: &mut config::Config) {
@@ -817,6 +885,15 @@ pub(crate) fn finalize_launch_config_with_ssh(
             }
         }
     }
+    // Env files load before the automatic API-key forward below, so a key
+    // the user put in a file counts as explicit and is not replaced by the
+    // host's value.
+    if !config.env_from_file.is_empty() {
+        let mut entries =
+            config::load_env_files(&config.env_from_file, project)?;
+        entries.extend(config.env_pass);
+        config.env_pass = entries;
+    }
     if config.agent_state_enabled() {
         let harnesses: Vec<String> = config
             .effective_harnesses()
@@ -834,12 +911,6 @@ pub(crate) fn finalize_launch_config_with_ssh(
                 }
             }
         }
-    }
-    if !config.env_from_file.is_empty() {
-        let mut entries =
-            config::load_env_files(&config.env_from_file, project)?;
-        entries.extend(config.env_pass);
-        config.env_pass = entries;
     }
     let github = github_auth::prepare(&mut config, project, dry_run);
     if let Some(path) = github.config_dir.filter(|path| path.is_dir()) {
@@ -874,14 +945,84 @@ pub(crate) fn finalize_launch_config_with_ssh(
     })
 }
 
+/// When an external trusted layer (global config, named profile, or CLI)
+/// enables unrestricted `--network` for this launch, the harness's own
+/// canonical model API hosts saved by onboarding (`Filtered model API access`)
+/// are redundant because unrestricted network already reaches them.
+///
+/// Only the launch harnesses' canonical `api_hosts` are stripped from the
+/// project-grants layer — never custom `allow_hosts`, `allow_private_hosts`,
+/// `secret_hosts`, `forward_ports`, `publish_ports`, global `allow_hosts`, or
+/// CLI `--allow-host`. Every genuine contradiction still fails closed in
+/// `validate_network_flags`.
+fn strip_redundant_onboarding_api_hosts(
+    grants: &mut config::Config,
+    global: &config::Config,
+    cli: &cli::CliArgs,
+    constraints: &config::Config,
+    project: &std::path::Path,
+    trusted_constraints: bool,
+) {
+    if grants.allow_hosts.is_empty() || grants.network_enabled() {
+        return;
+    }
+    // The saved layer may explicitly turn off unrestricted access while
+    // keeping its filtered hosts. Follow the same network precedence as
+    // the launch so those hosts are retained when that choice wins.
+    let mut inherited = global.clone();
+    inherited.network = grants.network.or(inherited.network);
+    let baseline = config::merge(cli, inherited);
+    let external = if trusted_constraints {
+        config::merge_trusted_project(baseline, constraints.clone())
+    } else {
+        config::merge_with_global_report(baseline, constraints.clone(), project)
+            .0
+    };
+    if !external.network_enabled() {
+        return;
+    }
+    let effective_command: &[String] = if !cli.command.is_empty() {
+        &cli.command
+    } else if !constraints.command.is_empty() {
+        &constraints.command
+    } else if !grants.command.is_empty() {
+        &grants.command
+    } else {
+        &global.command
+    };
+    let effective_harnesses: &[String] = if !cli.harnesses.is_empty() {
+        &cli.harnesses
+    } else {
+        &grants.runtime_harnesses
+    };
+    let api_hosts = command::default_egress_hosts_for(
+        effective_harnesses,
+        effective_command,
+    );
+    if api_hosts.is_empty() {
+        return;
+    }
+    grants
+        .allow_hosts
+        .retain(|host| !api_hosts.contains(&host.as_str()));
+}
+
 fn build_onboarding_effective(
     global: config::Config,
-    proposed: config::Config,
+    mut proposed: config::Config,
     cli: &cli::CliArgs,
     constraints: config::Config,
     project: &std::path::Path,
     trusted_constraints: bool,
 ) -> Result<config::Config, String> {
+    strip_redundant_onboarding_api_hosts(
+        &mut proposed,
+        &global,
+        cli,
+        &constraints,
+        project,
+        trusted_constraints,
+    );
     let trusted = config::merge_trusted_project(global, proposed);
     let baseline = config::merge(cli, trusted);
     let mut effective = if trusted_constraints {
@@ -892,6 +1033,8 @@ fn build_onboarding_effective(
     if !cli.command.is_empty() {
         effective.command = cli.command.clone();
     }
+    effective.runtime_harnesses =
+        command::resolve_harnesses(&effective.command, &cli.harnesses)?;
     config::absolutize_user_paths(&mut effective, project);
     apply_browser_profile(&mut effective, true);
     Ok(effective)
@@ -1570,15 +1713,25 @@ fn run(
     } else {
         &legacy_project
     };
-    let global_selection = if store.global.exists() {
-        config::global_config_for_command_report(
-            config_store::load_global(&store)?,
-            &cli,
-            global_command_selector,
-        )?
+    let (global_selection, linked_global_policy) = if store.has_global_file()? {
+        let (policy, source) = config_store::load_global_with_source(&store)?;
+        (
+            config::global_config_for_command_report(
+                policy,
+                &cli,
+                global_command_selector,
+            )?,
+            source,
+        )
     } else {
         // Read-only compatibility path. Writable modes migrated this above.
-        config::load_global_for_command_report(&cli, global_command_selector)?
+        (
+            config::load_global_for_command_report(
+                &cli,
+                global_command_selector,
+            )?,
+            None,
+        )
     };
     for table in &global_selection.ignored_command_tables {
         output::security_warn(&format!(
@@ -1596,7 +1749,6 @@ fn run(
     let global = global_selection.config;
     let onboarding_complete = stored_project.onboarding_complete;
     let global_for_onboarding = global.clone();
-    let trusted = config::merge_trusted_project(global, stored_project.grants);
     let project_config = if using_external_project {
         stored_project.constraints
     } else {
@@ -1604,9 +1756,19 @@ fn run(
     };
     let legacy_project_trusted = !using_external_project
         && config::project_config_is_trusted(
-            &trusted.trust_project_config,
+            &global.trust_project_config,
             &invocation_cwd,
         );
+    let mut initial_grants = stored_project.grants;
+    strip_redundant_onboarding_api_hosts(
+        &mut initial_grants,
+        &global,
+        &cli,
+        &project_config,
+        &invocation_cwd,
+        legacy_project_trusted,
+    );
+    let trusted = config::merge_trusted_project(global, initial_grants);
     let provenance = policy_provenance(
         using_external_project,
         external_has_grants,
@@ -1630,7 +1792,15 @@ fn run(
             &invocation_cwd,
         )
     };
-    let mut profile_layers = grants_without_profile.map(|grants| {
+    let mut profile_layers = grants_without_profile.map(|mut grants| {
+        strip_redundant_onboarding_api_hosts(
+            &mut grants,
+            &global_without_profile,
+            &cli,
+            &project_config,
+            &invocation_cwd,
+            legacy_project_trusted,
+        );
         let baseline = config::merge(
             &cli,
             config::merge_trusted_project(
@@ -1912,6 +2082,7 @@ fn run(
     for warning in security_warnings {
         output::security_warn(&warning.text);
     }
+    config.linked_global_policy = linked_global_policy;
     // Resolve any relative paths in rw_maps/ro_maps against the user's
     // invocation cwd before they reach bwrap/landlock/seatbelt (issue
     // #54). Done here so display_status and the --init save path see
@@ -2089,6 +2260,13 @@ fn run(
     {
         output::warn(hint);
     }
+    if launch_runner.config().has_harness("claude")
+        && let (Some(dir), Some(home)) =
+            (launch_runner.config().claude_dir.as_deref(), audit_home())
+        && let Some(warning) = claude_dir_instructions_warning(&home, dir)
+    {
+        output::warn(&warning);
+    }
     validate_egress_log(
         cli.egress_log.as_deref(),
         launch_runner.config().network_mode(),
@@ -2101,6 +2279,7 @@ fn run(
     let config = launch_runner.config();
     // Check sandbox tool is available
     sandbox::check()?;
+    sandbox::check_not_nested(cli.dry_run)?;
 
     // Platform-specific info messages (e.g. no-op flags on macOS)
     sandbox::platform_notes(config);
@@ -2166,6 +2345,7 @@ fn run(
     {
         let mut allowlist = config.allow_hosts().to_vec();
         allowlist.extend(config.allow_private_hosts().iter().cloned());
+        proxy::validate_allowlist(&allowlist)?;
         let mut proxy_config = proxy::ProxyConfig::new(allowlist);
         proxy_config.allow_private_hosts =
             config.allow_private_hosts().to_vec();
@@ -2176,6 +2356,7 @@ fn run(
         // (`cargo build --release`, `cargo install`) has neither the env-var
         // read nor the string, so they cannot be reached at runtime.
         proxy_config.danger_allow_private = test_allow_private();
+        proxy_config.danger_any_port = test_allow_private();
         proxy_config.danger_extra_roots = test_extra_roots();
         // The audit handle is supervisor-side; the sandbox never sees
         // the file it appends to.
@@ -2202,6 +2383,7 @@ fn run(
     {
         let mut allowlist = config.allow_hosts().to_vec();
         allowlist.extend(config.allow_private_hosts().iter().cloned());
+        proxy::validate_allowlist(&allowlist)?;
         let mut proxy_config = proxy::ProxyConfig::new(allowlist);
         proxy_config.allow_private_hosts =
             config.allow_private_hosts().to_vec();
@@ -2329,13 +2511,14 @@ fn run(
     {
         eprintln!(
             "{}",
-            onboarding::render_effective_access_with_profile(
+            onboarding::render_effective_access_with_forge(
                 config,
                 &invocation_cwd,
                 &harness,
                 saved,
                 &approved_env_names,
                 cli.profile.as_deref(),
+                launch_runner.forge.as_ref(),
             )?
         );
     }
@@ -2746,6 +2929,7 @@ fn error_exit_code(message: &str) -> i32 {
         || message.contains("Failed to execute bwrap")
         || message.contains("bwrap found at")
         || message.contains("sandbox-exec not found")
+        || message.contains("already running inside a macOS sandbox")
     {
         integration::EXIT_BACKEND_UNAVAILABLE
     } else {
@@ -2758,15 +2942,15 @@ mod tests {
     use super::{
         LaunchRunner, apply_browser_profile, browser_display_hint,
         build_noninteractive_onboarding_effective, build_onboarding_effective,
-        command_is_browser, command_needs_direct_tty,
-        default_agent_api_egress_applies, default_registry_egress_applies,
-        default_resize_redraw_key, error_exit_code,
-        exec_requires_terminal_passthrough, finalize_launch_config,
-        internal_mode_inherits_quiet, materialize_approved_env_names,
-        policy_provenance, prune_missing_path_entries, pty_proxy_active,
-        resolve_browser_profile, running_inside_multiplexer,
-        should_auto_save_project_config, should_check_update,
-        should_save_global_preferences,
+        claude_dir_instructions_warning, command_is_browser,
+        command_needs_direct_tty, default_agent_api_egress_applies,
+        default_registry_egress_applies, default_resize_redraw_key,
+        error_exit_code, exec_requires_terminal_passthrough,
+        finalize_launch_config, internal_mode_inherits_quiet,
+        materialize_approved_env_names, policy_provenance,
+        prune_missing_path_entries, pty_proxy_active, resolve_browser_profile,
+        running_inside_multiplexer, should_auto_save_project_config,
+        should_check_update, should_save_global_preferences,
         untrusted_project_command_carries_credentials, validate_egress_log_on,
         validate_network_flags, validate_write_flags,
     };
@@ -2775,6 +2959,59 @@ mod tests {
     use crate::onboarding::Selection;
     use crate::test_utils::{ENV_LOCK, EnvVarGuard};
     use std::path::Path;
+
+    #[test]
+    fn claude_dir_warning_cases() {
+        use std::fs;
+        // Other tests point TMPDIR at hostile paths; hold the lock so
+        // temp_dir() is stable for the whole case list.
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir()
+            .join(format!("aij-claude-dir-warn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let custom = root.join("custom");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+        let w = |d: &Path| claude_dir_instructions_warning(&home, d);
+
+        // host file missing
+        assert!(w(&custom).is_none());
+        fs::write(home.join(".claude/CLAUDE.md"), "x").unwrap();
+        // claude dir is the host dir
+        assert!(w(&home.join(".claude")).is_none());
+        // custom dir without CLAUDE.md; no rules dir, so no rules advice
+        let msg = w(&custom).unwrap();
+        assert!(!msg.contains("rules"), "{msg}");
+        fs::create_dir_all(home.join(".claude/rules")).unwrap();
+        assert!(w(&custom).unwrap().contains("rules"));
+        // custom CLAUDE.md without import
+        fs::write(custom.join("CLAUDE.md"), "hello\n").unwrap();
+        assert!(w(&custom).is_some());
+        // tilde import
+        fs::write(custom.join("CLAUDE.md"), "a\n@~/.claude/CLAUDE.md\n")
+            .unwrap();
+        assert!(w(&custom).is_none());
+        // absolute import
+        let abs = home.join(".claude/CLAUDE.md");
+        fs::write(custom.join("CLAUDE.md"), format!("@{}\n", abs.display()))
+            .unwrap();
+        assert!(w(&custom).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // CLAUDE.md symlinked to the host file
+            fs::remove_file(custom.join("CLAUDE.md")).unwrap();
+            symlink(&abs, custom.join("CLAUDE.md")).unwrap();
+            assert!(w(&custom).is_none());
+            // claude_dir symlinked to the host dir
+            let link = root.join("link");
+            symlink(home.join(".claude"), &link).unwrap();
+            assert!(w(&link).is_none());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn egress_log_is_refused_off_linux_even_with_filtered_egress() {
@@ -2871,6 +3108,22 @@ mod tests {
             browser_profile: Some("hard".into()),
             ..Config::default()
         }));
+        // --no-browser (or browser_profile = "off" | "none" | "disabled")
+        // is not a browser launch, so the default still applies.
+        for off in ["off", "none", "disabled"] {
+            assert_eq!(
+                default_registry_egress_applies(&Config {
+                    browser_profile: Some(off.into()),
+                    ..Config::default()
+                }),
+                cfg!(target_os = "linux"),
+                "browser_profile = {off:?}"
+            );
+        }
+        assert!(!default_registry_egress_applies(&Config {
+            browser_profile: Some("unknown".into()),
+            ..Config::default()
+        }));
     }
 
     #[test]
@@ -2949,6 +3202,68 @@ mod tests {
         assert!(!default_agent_api_egress_applies(&claude(|c| {
             c.browser_profile = Some("hard".into());
         })));
+        // --no-browser is not a browser launch: the API host stays allowed.
+        for off in ["off", "none", "disabled"] {
+            let mut config = claude(|_| {});
+            config.browser_profile = Some(off.into());
+            assert!(
+                default_agent_api_egress_applies(&config),
+                "browser_profile = {off:?}"
+            );
+        }
+        assert!(!default_agent_api_egress_applies(&claude(|c| {
+            c.browser_profile = Some("unknown".into());
+        })));
+    }
+
+    #[test]
+    fn env_file_api_key_is_not_replaced_by_the_host_key() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "from-host");
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-env-file-api-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = root.join("agent.env");
+        std::fs::write(&file, "ANTHROPIC_API_KEY=from-file\n").unwrap();
+        std::fs::set_permissions(
+            &file,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let host = [("ANTHROPIC_API_KEY".to_string(), "from-host".to_string())];
+        let resolved = |env_from_file, env_pass| {
+            let finalized = finalize_launch_config(
+                Config {
+                    command: vec!["claude".into()],
+                    env_from_file,
+                    env_pass,
+                    ..Config::default()
+                },
+                &project,
+                true,
+            )
+            .unwrap();
+            let mut env = Vec::new();
+            crate::config::apply_env_pass(
+                &mut env,
+                &finalized.config.env_pass,
+                &host,
+            );
+            env.into_iter()
+                .find(|(name, _)| name == "ANTHROPIC_API_KEY")
+                .map(|(_, value)| value)
+        };
+
+        let forwarded = resolved(vec![], vec![]);
+        let from_file = resolved(vec![file.clone()], vec![]);
+        let from_cli =
+            resolved(vec![file], vec!["ANTHROPIC_API_KEY=from-cli".into()]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(forwarded.as_deref(), Some("from-host"));
+        assert_eq!(from_file.as_deref(), Some("from-file"));
+        assert_eq!(from_cli.as_deref(), Some("from-cli"));
     }
 
     #[test]
@@ -3740,6 +4055,40 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_preserves_explicit_harnesses_for_a_wrapper() {
+        let cli = CliArgs {
+            command: vec!["./wrapper".into()],
+            harnesses: vec!["grok".into(), "kimi".into()],
+            agent_state: Some(true),
+            ..CliArgs::default()
+        };
+        let project = Path::new("/project");
+        let interactive = build_onboarding_effective(
+            Config::default(),
+            Config::default(),
+            &cli,
+            Config::default(),
+            project,
+            false,
+        )
+        .unwrap();
+        let mut noninteractive = build_noninteractive_onboarding_effective(
+            &Config::default(),
+            "grok",
+            &cli,
+            Config::default(),
+            project,
+        )
+        .unwrap();
+        crate::onboarding::apply_secure_defaults(&mut noninteractive, &cli);
+
+        for config in [interactive, noninteractive] {
+            assert_eq!(config.effective_harnesses(), ["grok", "kimi"]);
+            assert!(config.agent_state_enabled());
+        }
+    }
+
+    #[test]
     fn noninteractive_offline_global_keeps_explicit_cli_host_grant() {
         let effective = build_noninteractive_onboarding_effective(
             &Config {
@@ -3858,6 +4207,239 @@ mod tests {
     }
 
     #[test]
+    fn cli_and_global_network_drop_redundant_onboarding_model_api_hosts() {
+        let proposed = Selection {
+            api_access: true,
+            agent_state: true,
+            ..Selection::default()
+        }
+        .grants("antigravity");
+        assert!(!proposed.allow_hosts.is_empty());
+
+        let cli_network = CliArgs {
+            network: Some(true),
+            command: vec!["ai-memory".into(), "run".into(), "agy".into()],
+            ..CliArgs::default()
+        };
+        let effective = build_onboarding_effective(
+            Config::default(),
+            proposed.clone(),
+            &cli_network,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(effective.network_enabled());
+        assert!(
+            effective.allow_hosts.is_empty(),
+            "redundant harness API hosts should not conflict with --network"
+        );
+        validate_network_flags(&effective).unwrap();
+
+        let global_network = Config {
+            network: Some(true),
+            ..Config::default()
+        };
+        let cli_plain = CliArgs {
+            command: vec!["agy".into()],
+            ..CliArgs::default()
+        };
+        let effective_from_global = build_onboarding_effective(
+            global_network,
+            proposed,
+            &cli_plain,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(effective_from_global.network_enabled());
+        assert!(effective_from_global.allow_hosts.is_empty());
+        validate_network_flags(&effective_from_global).unwrap();
+
+        let noninteractive = build_noninteractive_onboarding_effective(
+            &Config::default(),
+            "antigravity",
+            &cli_network,
+            Config::default(),
+            Path::new("/project"),
+        )
+        .unwrap();
+        assert!(noninteractive.network_enabled());
+        assert!(noninteractive.allow_hosts.is_empty());
+        validate_network_flags(&noninteractive).unwrap();
+    }
+
+    #[test]
+    fn saved_filtered_posture_overrides_global_unrestricted_network() {
+        let mut grants = Selection {
+            api_access: true,
+            ..Selection::default()
+        }
+        .grants("claude");
+        grants.network = Some(false);
+        let mut cli = CliArgs {
+            command: vec!["claude".into()],
+            ..CliArgs::default()
+        };
+        let global = Config {
+            network: Some(true),
+            ..Config::default()
+        };
+        let project = Path::new("/project");
+
+        let saved = build_onboarding_effective(
+            global.clone(),
+            grants.clone(),
+            &cli,
+            Config::default(),
+            project,
+            false,
+        )
+        .unwrap();
+        assert_eq!(saved.network_mode(), crate::config::NetworkMode::Filtered);
+        assert_eq!(saved.allow_hosts, ["api.anthropic.com"]);
+
+        cli.network = Some(true);
+        let override_for_launch = build_onboarding_effective(
+            global,
+            grants,
+            &cli,
+            Config::default(),
+            project,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            override_for_launch.network_mode(),
+            crate::config::NetworkMode::Full
+        );
+        validate_network_flags(&override_for_launch).unwrap();
+    }
+
+    #[test]
+    fn cli_network_still_refuses_explicit_filtered_hosts_and_honors_constraints()
+     {
+        let cli_network = CliArgs {
+            network: Some(true),
+            command: vec!["claude".into()],
+            ..CliArgs::default()
+        };
+
+        let mut with_custom_host = Selection {
+            api_access: true,
+            requested_hosts: vec!["example.com".into()],
+            ..Selection::default()
+        }
+        .grants("claude");
+        let effective = build_onboarding_effective(
+            Config::default(),
+            with_custom_host.clone(),
+            &cli_network,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        let error = validate_network_flags(&effective).unwrap_err();
+        assert!(
+            error.contains("mutually exclusive"),
+            "unrestricted network should conflict with an explicit filtered host"
+        );
+        assert_eq!(effective.allow_hosts, vec!["example.com"]);
+
+        with_custom_host.allow_hosts = vec!["api.anthropic.com".into()];
+        with_custom_host.allow_private_hosts = vec!["10.0.0.5".into()];
+        let effective_private = build_onboarding_effective(
+            Config::default(),
+            with_custom_host,
+            &cli_network,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(
+            validate_network_flags(&effective_private)
+                .unwrap_err()
+                .contains("mutually exclusive")
+        );
+
+        let cli_both = CliArgs {
+            network: Some(true),
+            allow_hosts: vec!["api.anthropic.com".into()],
+            command: vec!["claude".into()],
+            ..CliArgs::default()
+        };
+        let effective_cli_both = build_onboarding_effective(
+            Config::default(),
+            Selection {
+                api_access: true,
+                ..Selection::default()
+            }
+            .grants("claude"),
+            &cli_both,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(
+            validate_network_flags(&effective_cli_both)
+                .unwrap_err()
+                .contains("mutually exclusive")
+        );
+
+        let global_filtered = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            ..Config::default()
+        };
+        let effective_global_filtered = build_onboarding_effective(
+            global_filtered,
+            Selection {
+                api_access: true,
+                ..Selection::default()
+            }
+            .grants("claude"),
+            &cli_network,
+            Config::default(),
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(
+            validate_network_flags(&effective_global_filtered)
+                .unwrap_err()
+                .contains("mutually exclusive")
+        );
+
+        let offline_constraint = Config {
+            network: Some(false),
+            ..Config::default()
+        };
+        let effective_constrained = build_onboarding_effective(
+            Config::default(),
+            Selection {
+                api_access: true,
+                ..Selection::default()
+            }
+            .grants("claude"),
+            &cli_network,
+            offline_constraint,
+            Path::new("/project"),
+            false,
+        )
+        .unwrap();
+        assert!(!effective_constrained.network_enabled());
+        assert_eq!(
+            effective_constrained.allow_hosts,
+            vec!["api.anthropic.com"]
+        );
+        validate_network_flags(&effective_constrained).unwrap();
+    }
+
+    #[test]
     fn missing_approved_environment_name_fails_closed_except_in_editor() {
         let name = "AI_JAIL_DEFINITELY_MISSING_APPROVED_ENV_7F4B".to_string();
         assert!(std::env::var_os(&name).is_none());
@@ -3952,6 +4534,13 @@ mod tests {
                 "AJ-ENV-002 approved environment variable is missing"
             ),
             crate::integration::EXIT_BLOCKED
+        );
+        assert_eq!(
+            error_exit_code(
+                "ai-jail is already running inside a macOS sandbox \
+                 (Seatbelt cannot be nested)."
+            ),
+            crate::integration::EXIT_BACKEND_UNAVAILABLE
         );
         assert_eq!(error_exit_code("ordinary configuration error"), 1);
     }

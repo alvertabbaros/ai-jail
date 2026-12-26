@@ -35,6 +35,41 @@ pub fn check() -> Result<(), String> {
     }
 }
 
+const NESTED_MSG: &str = "ai-jail is already running inside a macOS \
+    sandbox (Seatbelt cannot be nested). Run ai-jail from an unsandboxed \
+    shell, or disable the outer sandbox.";
+
+unsafe extern "C" {
+    // <sandbox.h>; variadic tail unused. Returns non-zero when the pid is
+    // sandboxed (verified: 0 unsandboxed, 1 under sandbox-exec).
+    fn sandbox_check(pid: i32, operation: *const u8, kind: i32, ...) -> i32;
+}
+
+fn already_sandboxed() -> bool {
+    // SANDBOX_FILTER_NONE = 0, NULL operation: "is this pid sandboxed".
+    unsafe {
+        sandbox_check(std::process::id() as i32, std::ptr::null(), 0) != 0
+    }
+}
+
+/// Seatbelt cannot nest: `sandbox-exec` inside a sandboxed process fails
+/// with `sandbox_apply: Operation not permitted`. Fail fast with a clear
+/// message; a dry run only gets a warning since it applies nothing.
+pub fn check_not_nested(dry_run: bool) -> Result<Option<&'static str>, String> {
+    nested_decision(already_sandboxed(), dry_run)
+}
+
+fn nested_decision(
+    sandboxed: bool,
+    dry_run: bool,
+) -> Result<Option<&'static str>, String> {
+    match (sandboxed, dry_run) {
+        (false, _) => Ok(None),
+        (true, true) => Ok(Some(NESTED_MSG)),
+        (true, false) => Err(NESTED_MSG.into()),
+    }
+}
+
 pub fn platform_notes(config: &Config) {
     output::warn(
         "macOS backend uses deprecated sandbox-exec; treat this as legacy containment.",
@@ -106,7 +141,7 @@ pub fn build(
     } else {
         None
     };
-    let profile =
+    let (profile, ssh_agent) =
         build_profile(config, project_dir, verbose, sandbox_tty, proxy_port)?;
     let launch = super::build_launch_command(config);
 
@@ -118,6 +153,9 @@ pub fn build(
     cmd.current_dir(project_dir);
 
     apply_child_env(&mut cmd, config, proxy_port, codex_ps_shim.as_deref());
+    if let Some(socket) = ssh_agent {
+        cmd.env("SSH_AUTH_SOCK", socket);
+    }
 
     // The profile only grants RW inside the dedicated session scratch
     // dir; TMPDIR must point there or every temp operation in the
@@ -291,7 +329,7 @@ pub fn dry_run(
     proxy_port: Option<u16>,
 ) -> Result<String, String> {
     // No PTY exists for a dry run, so no terminal ioctl rule is emitted.
-    let profile =
+    let (profile, _) =
         build_profile(config, project_dir, verbose, None, proxy_port)?;
     let launch = super::build_launch_command(config);
 
@@ -311,13 +349,9 @@ fn build_profile(
     verbose: bool,
     sandbox_tty: Option<&Path>,
     proxy_port: Option<u16>,
-) -> Result<String, String> {
-    let profile = generate_sbpl_profile_for_tty(
-        config,
-        project_dir,
-        sandbox_tty,
-        proxy_port,
-    )?;
+) -> Result<(String, Option<PathBuf>), String> {
+    let (profile, ssh_agent) =
+        generate_launch_profile(config, project_dir, sandbox_tty, proxy_port)?;
 
     if verbose {
         output::verbose("SBPL profile:");
@@ -326,16 +360,14 @@ fn build_profile(
         }
     }
 
-    Ok(profile)
+    Ok((profile, ssh_agent))
 }
 
 fn canonicalize_or_keep(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    super::canonicalize_existing_prefix(p)
 }
 
-/// Append one character to an SBPL-string-escaped output. Shared
-/// between `sbpl_escape` (plain literal) and `sbpl_regex_escape`
-/// (regex literal — adds metacharacter escaping on top).
+/// Append one character to an SBPL-string-escaped output.
 fn push_sbpl_escaped(c: char, out: &mut String) {
     match c {
         '\\' => out.push_str("\\\\"),
@@ -355,23 +387,30 @@ fn sbpl_escape(input: &str) -> String {
     out
 }
 
-/// Escape a literal path for use as an SBPL regex pattern.
-/// Escapes both regex metacharacters and SBPL string characters.
+/// Escape a literal path for use in an SBPL regex pattern: regex
+/// metacharacters and backslashes get a backslash. Wrap the finished
+/// pattern with `sbpl_regex`, which adds the SBPL string escaping.
 fn sbpl_regex_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for c in input.chars() {
         match c {
-            // Regex metacharacters get a single backslash; the SBPL
-            // string-escape pass below then escapes that backslash again.
             '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^'
-            | '$' | '|' => {
+            | '$' | '|' | '\\' => {
                 out.push('\\');
                 out.push(c);
             }
-            _ => push_sbpl_escaped(c, &mut out),
+            _ => out.push(c),
         }
     }
     out
+}
+
+/// A `(regex ...)` filter for `pattern`, as a plain string literal. A raw
+/// `#"..."` literal cannot hold a `"`, and it would hand the regex an
+/// escaped newline as `\n`, which the regex reads as a plain `n`. The
+/// SBPL string escaping also doubles the pattern's regex backslashes.
+fn sbpl_regex(pattern: &str) -> String {
+    format!("(regex \"{}\")", sbpl_escape(pattern))
 }
 
 fn sbpl_path(p: &Path) -> String {
@@ -397,12 +436,27 @@ fn generate_sbpl_profile_filtered(
         .unwrap()
 }
 
+#[cfg(test)]
 fn generate_sbpl_profile_for_tty(
     config: &Config,
     project_dir: &Path,
     sandbox_tty: Option<&Path>,
     proxy_port: Option<u16>,
 ) -> Result<String, String> {
+    generate_launch_profile(config, project_dir, sandbox_tty, proxy_port)
+        .map(|(profile, _)| profile)
+}
+
+fn generate_launch_profile(
+    config: &Config,
+    project_dir: &Path,
+    sandbox_tty: Option<&Path>,
+    proxy_port: Option<u16>,
+) -> Result<(String, Option<PathBuf>), String> {
+    #[cfg(not(test))]
+    crate::config_store::validate_project_dir(&canonicalize_or_keep(
+        project_dir,
+    ))?;
     let lockdown = config.lockdown_enabled();
     let exempt = super::dotdir_exemptions(config);
     let agent_state = agent_state_paths(config);
@@ -443,6 +497,29 @@ fn generate_sbpl_profile_for_tty(
         project_dir,
     );
     deny_paths.extend(explicit_deny_paths.clone());
+    let home = super::home_dir();
+    let mut user_deny_paths: Vec<PathBuf> = config
+        .hide_dotdirs
+        .iter()
+        .map(|name| home.join(format!(".{}", name.trim_start_matches('.'))))
+        .collect();
+    user_deny_paths.extend(
+        mask_patterns
+            .iter()
+            .chain(explicit_deny_paths.iter())
+            .cloned(),
+    );
+    let ssh_agent = if ssh_active(config) {
+        std::env::var_os("SSH_AUTH_SOCK").and_then(|path| {
+            resolve_ssh_agent(Path::new(&path), &user_deny_paths)
+        })
+    } else {
+        None
+    };
+    let user_deny_paths: Vec<_> = user_deny_paths
+        .iter()
+        .map(|path| canonicalize_or_keep(path))
+        .collect();
     let writable_paths = macos_writable_paths(project_dir, config, lockdown);
     let atomic_paths = macos_atomic_write_paths(config);
     let resolved_read_paths = macos_read_paths(config, project_dir);
@@ -450,9 +527,14 @@ fn generate_sbpl_profile_for_tty(
         writable_paths
             .iter()
             .chain(atomic_paths.iter())
-            .chain(resolved_read_paths.iter())
-            .map(|path| (path.as_path(), path.as_path())),
+            .map(|path| (path.as_path(), path.as_path(), true))
+            .chain(
+                resolved_read_paths
+                    .iter()
+                    .map(|path| (path.as_path(), path.as_path(), false)),
+            ),
         deny_paths.iter().map(PathBuf::as_path),
+        config.linked_global_policy.as_deref(),
     )?;
     // Read-only intents need explicit write denies: SBPL is
     // last-match-wins, so an `--map` or `--overlay-map` path inside the
@@ -464,14 +546,25 @@ fn generate_sbpl_profile_for_tty(
     // without the write deny, a `--mask`ed project file the agent cannot read
     // could still be overwritten blindly through the project write allowance.
     write_deny_paths.extend(mask_patterns);
-    write_deny_paths.extend(
-        config
-            .ro_maps
-            .iter()
-            .chain(config.overlay_maps.iter())
-            .filter(|p| super::path_exists(p))
-            .cloned(),
-    );
+    for p in &config.ro_maps {
+        let source = crate::config::map_source(p);
+        if !super::path_exists(&source) {
+            output::warn(&format!(
+                "Map: {} does not exist; read grant skipped, write deny applied",
+                source.display()
+            ));
+        }
+        write_deny_paths.push(source);
+    }
+    for p in &config.overlay_maps {
+        if !super::path_exists(p) {
+            output::warn(&format!(
+                "Overlay map: {} does not exist; read grant skipped, write deny applied",
+                p.display()
+            ));
+        }
+        write_deny_paths.push(p.clone());
+    }
     let devin_installation_paths = devin_installation_write_denies(config);
 
     let mut profile = String::new();
@@ -491,12 +584,14 @@ fn generate_sbpl_profile_for_tty(
     push_allow_pty_section(&mut profile, config);
     push_network_section(&mut profile, config, proxy_port);
     push_codex_control_socket_section(&mut profile, config);
+    push_ssh_section(&mut profile, config, ssh_agent.as_deref());
     let is_claude = config.has_harness("claude");
     push_file_read_section(
         &mut profile,
         config,
         project_dir,
         &deny_paths,
+        &user_deny_paths,
         &credentials,
         is_claude,
     );
@@ -509,14 +604,83 @@ fn generate_sbpl_profile_for_tty(
         is_claude,
     );
     push_docker_section(&mut profile, docker_active(config, lockdown));
-    // This must follow all write grants, including the optional Docker socket
+    // These must follow all write grants, including the optional Docker socket
     // rule emitted above, because SBPL uses last-match-wins semantics.
+    push_git_metadata_write_denies(&mut profile, config, project_dir, lockdown);
     push_devin_installation_write_denies(
         &mut profile,
         &devin_installation_paths,
     );
 
-    Ok(profile)
+    Ok((profile, ssh_agent))
+}
+
+/// Resolve the ambient socket before exposing it. Walk each link and its
+/// ancestors so an explicit restriction still applies when a link leads
+/// outside the restricted directory. The child uses the resolved path.
+fn resolve_ssh_agent(path: &Path, denied: &[PathBuf]) -> Option<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::Component;
+
+    if !path.is_absolute() {
+        return None;
+    }
+    let original = path.metadata().ok()?;
+    if !original.file_type().is_socket() {
+        return None;
+    }
+    let denied_nodes: Vec<_> = denied
+        .iter()
+        .flat_map(|path| [path.symlink_metadata(), path.metadata()])
+        .filter_map(Result::ok)
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+        .collect();
+
+    let mut pending = path.to_path_buf();
+    'resolve: for _ in 0..=32 {
+        let mut resolved = PathBuf::new();
+        let mut components = pending.components();
+        while let Some(component) = components.next() {
+            match component {
+                Component::ParentDir if resolved.parent().is_some() => {
+                    resolved.pop();
+                }
+                Component::ParentDir => {}
+                _ => resolved.push(component),
+            }
+            if denied.iter().any(|path| {
+                !path.as_os_str().is_empty() && resolved.starts_with(path)
+            }) {
+                return None;
+            }
+            let metadata = resolved.symlink_metadata().ok()?;
+            if denied_nodes.contains(&(metadata.dev(), metadata.ino())) {
+                return None;
+            }
+            if metadata.is_symlink() {
+                let target = resolved.read_link().ok()?;
+                resolved.pop();
+                pending = resolved.join(target).join(components.as_path());
+                continue 'resolve;
+            }
+            if !components.as_path().as_os_str().is_empty()
+                && !metadata.is_dir()
+            {
+                return None;
+            }
+        }
+
+        let socket = resolved.canonicalize().ok()?;
+        let metadata = socket.symlink_metadata().ok()?;
+        // Darwin caps sun_path at 104 bytes including the terminating NUL.
+        return (socket.to_str()?.len() < 104
+            && metadata.file_type().is_socket()
+            && (metadata.dev(), metadata.ino())
+                == (original.dev(), original.ino())
+            && !denied_nodes.contains(&(metadata.dev(), metadata.ino())))
+        .then_some(socket);
+    }
+    None
 }
 
 /// Let Claude use the macOS Keychain services for its OAuth credential.
@@ -881,6 +1045,58 @@ fn push_codex_control_socket_section(profile: &mut String, config: &Config) {
     ));
 }
 
+/// `--ssh` and selected-key SSH. OpenSSH looks up the current user before
+/// anything else and exits with "No user exists for uid N" when the directory
+/// service is denied, so allow that one service whenever full or selected-key
+/// SSH is active outside lockdown and browser mode (unless Codex's section
+/// already emitted it). For `--ssh`, the ambient host agent is a Unix socket,
+/// which Seatbelt checks as `network-outbound` against the resolved path: name
+/// that one path so the agent remains reachable when the network is filtered or
+/// off.
+fn push_ssh_section(
+    profile: &mut String,
+    config: &Config,
+    ssh_agent: Option<&Path>,
+) {
+    if !ssh_directory_lookup_active(config) {
+        return;
+    }
+    if !config.has_harness("codex") {
+        profile.push_str(
+            "; OpenSSH user lookup (--ssh / selected-key SSH)\n\
+             (allow mach-lookup \
+             (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n\n",
+        );
+    }
+    if ssh_active(config)
+        && let Some(socket) = ssh_agent.and_then(Path::to_str)
+    {
+        let escaped = sbpl_escape(socket);
+        profile.push_str("; Host SSH agent (--ssh)\n");
+        profile.push_str("(allow system-socket (socket-domain AF_UNIX))\n");
+        profile.push_str(&format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))\n\n"
+        ));
+    }
+}
+
+/// `--ssh` applies outside lockdown and browser mode, as on Linux.
+fn ssh_active(config: &Config) -> bool {
+    config.ssh_enabled()
+        && !config.lockdown_enabled()
+        && config.browser_profile().is_none()
+}
+
+fn ssh_directory_lookup_active(config: &Config) -> bool {
+    let selected_key_ssh = config
+        .env_pass
+        .iter()
+        .any(|entry| crate::ssh_restricted::is_runtime_env(entry));
+    (config.ssh_enabled() || selected_key_ssh)
+        && !config.lockdown_enabled()
+        && config.browser_profile().is_none()
+}
+
 /// `--macos-chromium`: the Chromium browser process registers a bootstrap
 /// service named `<bundle id>.MachPortRendezvousServer.<pid>` and its child
 /// processes look it up to receive their ports. Without both rules the
@@ -1003,6 +1219,7 @@ fn push_file_read_section(
     config: &Config,
     project_dir: &Path,
     deny_paths: &[PathBuf],
+    user_deny_paths: &[PathBuf],
     credentials: &[PathBuf],
     is_claude: bool,
 ) {
@@ -1081,15 +1298,25 @@ fn push_file_read_section(
     for deny_path in deny_paths {
         push_path_rule(profile, "deny", "file-read*", deny_path);
     }
-    // Credential grants that sit inside a still-denied subtree need
-    // their allow AFTER the denies: SBPL is last-match-wins, so an
-    // earlier allow would lose. --docker-config's config.json under the
-    // denied ~/.docker is the case; full-dir grants were already
-    // retained out of the deny list (#187).
+    // Credential grants that sit inside a still-denied built-in subtree
+    // need both their leaf allow and their ancestor read-metadata literals
+    // re-emitted AFTER the denies: SBPL is last-match-wins, and `(deny
+    // file-read* (subpath ".../.docker"))` covers `file-read-metadata` on
+    // `.docker` itself, which otherwise blocks traversal to `config.json`.
+    // Explicit user hides, masks, and deny-paths on the credential or any
+    // of its ancestors still win.
+    let mut allowed_credentials = Vec::new();
     for path in credentials {
-        if !deny_paths.contains(path) {
+        let canonical = canonicalize_or_keep(path);
+        let user_denied =
+            user_deny_paths.iter().any(|d| canonical.starts_with(d));
+        if !deny_paths.contains(path) && !user_denied {
             push_path_rule(profile, "allow", "file-read*", path);
+            allowed_credentials.push(canonical);
         }
+    }
+    if !allowed_credentials.is_empty() {
+        push_ancestor_metadata_rules(profile, &allowed_credentials);
     }
     profile.push('\n');
 }
@@ -1160,12 +1387,59 @@ fn push_file_write_section(
                 "^{regex_escaped}(\\.tmp\\.[0-9]+\\.[0-9a-f]+|\\.lock)$"
             );
             profile.push_str(&format!(
-                "(allow file-write* (regex #\"{siblings}\"))\n"
+                "(allow file-write* {})\n",
+                sbpl_regex(&siblings)
             ));
         }
     }
     for deny_path in deny_paths {
         push_path_rule(profile, "deny", "file-write*", deny_path);
+    }
+    profile.push('\n');
+}
+
+/// Opt-in write protection (`--protect-git-metadata`) for `.git`,
+/// `.git/commondir`, `.git/hooks`, `.git/config`, `config.worktree`, and
+/// `.gitmodules` inside the writable project (and any validated
+/// linked-worktree metadata directories when `--worktree` is active). Uses
+/// SBPL path regexes so not-yet-created files, linked-worktree `.git` pointer
+/// files, and `.git` directory renames inside the project remain covered.
+fn push_git_metadata_write_denies(
+    profile: &mut String,
+    config: &Config,
+    project_dir: &Path,
+    lockdown: bool,
+) {
+    if lockdown || !config.protect_git_metadata_enabled() {
+        return;
+    }
+    let canonical_project = canonicalize_or_keep(project_dir);
+    let proj = sbpl_regex_escape(canonical_project.to_string_lossy().as_ref());
+    let proj = proj.trim_end_matches('/');
+    profile
+        .push_str("; Git metadata write protection (--protect-git-metadata)\n");
+    profile.push_str(&format!(
+        "(deny file-write*\n  {}\n  {}\n  {}\n  {}\n  {})\n",
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/commondir$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/hooks(/.*)?$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.git/config(\\.worktree)?$")),
+        sbpl_regex(&format!("^{proj}/(.*/)?\\.gitmodules$")),
+    ));
+    if let Some(worktree) =
+        super::discover_git_worktree_paths(config, project_dir, false)
+    {
+        for dir in worktree.unique_paths() {
+            let canonical_wt = canonicalize_or_keep(&dir);
+            let wt = sbpl_regex_escape(canonical_wt.to_string_lossy().as_ref());
+            let wt = wt.trim_end_matches('/');
+            profile.push_str(&format!(
+                "(deny file-write*\n  {}\n  {}\n  {})\n",
+                sbpl_regex(&format!("^{wt}/commondir$")),
+                sbpl_regex(&format!("^{wt}/hooks(/.*)?$")),
+                sbpl_regex(&format!("^{wt}/config(\\.worktree)?$")),
+            ));
+        }
     }
     profile.push('\n');
 }
@@ -1547,11 +1821,9 @@ fn macos_writable_paths(
         }
     }
 
-    for p in &config.rw_maps {
-        if super::path_exists(p) {
-            paths.push(p.clone());
-        }
-    }
+    // A missing rw map still gets its rule (#208): a tool may create the
+    // path during the run, and Seatbelt rules do not need it to exist.
+    paths.extend(config.rw_maps.iter().cloned());
 
     paths
 }
@@ -1739,6 +2011,22 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
                 push_unique(canonicalize_or_keep(p));
             }
         }
+        // macos_writable_paths grants --claude-dir under the same
+        // conditions; Claude Code also has to read its settings there.
+        if let Some(dir) = &config.claude_dir
+            && super::path_exists(dir)
+        {
+            push_unique(canonicalize_or_keep(dir));
+        }
+        // macos_writable_paths grants ~/Library/Caches under
+        // --no-private-home; tools that keep their caches there, such as
+        // Go's build cache, have to read them back.
+        if !private_home {
+            let lib_caches = super::home_dir().join("Library/Caches");
+            if super::path_exists(&lib_caches) {
+                push_unique(canonicalize_or_keep(&lib_caches));
+            }
+        }
         // Without a read allowance on the command's install paths the
         // exec fails before the agent starts (#81). Unlike Linux, where
         // everything outside the private $HOME is already bind-mounted,
@@ -1783,7 +2071,13 @@ fn macos_read_paths(config: &Config, project_dir: &Path) -> Vec<PathBuf> {
         }
     }
 
-    for p in config.rw_maps.iter().chain(config.ro_maps.iter()) {
+    // A missing rw map is granted like its write rule (#208). A missing
+    // ro map stays skipped: there is nothing to read, and the launch
+    // warns about it.
+    for p in &config.rw_maps {
+        push_unique(canonicalize_or_keep(&crate::config::map_source(p)));
+    }
+    for p in &config.ro_maps {
         let source = crate::config::map_source(p);
         if super::path_exists(&source) {
             push_unique(canonicalize_or_keep(&source));
@@ -1947,24 +2241,28 @@ mod tests {
     }
 
     #[test]
-    fn docker_config_grant_inside_denied_dir_is_allowed_after_deny() {
-        // --docker-config grants only ~/.docker/config.json; the .docker
-        // dir deny stays, and the file's allow must be emitted AFTER the
-        // deny loop or it loses (last-match-wins).
+    fn docker_config_grant_inside_denied_dir_reemits_leaf_and_parent_metadata()
+    {
         let _env = ENV_LOCK.lock().unwrap();
         let home = std::env::temp_dir().join(format!(
             "ai-jail-seatbelt-docker-config-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&home);
+        let project = home.join("project");
         std::fs::create_dir_all(home.join(".docker")).unwrap();
-        std::fs::write(home.join(".docker/config.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(home.join(".docker/config.json"), "{\"auths\":{}}\n")
+            .unwrap();
+        std::fs::write(home.join(".docker/key.pem"), "secret-key\n").unwrap();
         // Canonical like the profile: /var -> /private/var on macOS.
         let home = std::fs::canonicalize(&home).unwrap();
+        let project = std::fs::canonicalize(&project).unwrap();
         let _home = EnvVarGuard::set("HOME", home.as_os_str());
 
         let docker = home.join(".docker");
         let config_json = docker.join("config.json");
+        let key_pem = docker.join("key.pem");
         let config = Config {
             command: vec!["bash".into()],
             no_mise: Some(true),
@@ -1979,20 +2277,254 @@ mod tests {
             "(allow file-read* (literal \"{}\"))",
             config_json.display()
         );
-        let profile =
-            generate_sbpl_profile(&config, Path::new("/tmp/test-project"));
-        let (Some(deny_at), Some(allow_at)) =
-            (profile.find(&deny), profile.rfind(&allow))
-        else {
-            panic!("missing docker deny/allow in profile:\n{profile}");
-        };
+        let metadata = format!(
+            "(allow file-read-metadata (literal \"{}\"))",
+            docker.display()
+        );
+        let broad_allow =
+            format!("(allow file-read* (subpath \"{}\"))", docker.display());
+        let profile = generate_sbpl_profile(&config, &project);
+
+        let deny_at = profile
+            .find(&deny)
+            .expect(".docker subtree deny must remain in place");
+        let allow_at = profile
+            .rfind(&allow)
+            .expect("config.json literal allow must be present");
+        let metadata_at = profile
+            .rfind(&metadata)
+            .expect(".docker read-metadata literal must be re-emitted");
         assert!(
-            allow_at > deny_at,
-            "config.json's winning allow (its last occurrence) must follow \
-             the .docker deny; SBPL is last-match-wins"
+            allow_at > deny_at && metadata_at > deny_at,
+            "both config.json allow and .docker metadata literal must follow \
+             the .docker subpath deny (SBPL is last-match-wins):\n{profile}"
+        );
+        assert!(
+            !profile.contains(&broad_allow),
+            "the config opt-in must not grant the whole .docker directory"
         );
 
+        // Live Seatbelt enforcement check (when unsandboxed): config.json is
+        // readable, while sibling secrets (key.pem) and directory listing
+        // stay denied.
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            assert!(
+                run_with_profile(&profile, "/bin/cat", &config_json),
+                "config.json must be readable under sandbox-exec"
+            );
+            assert!(
+                !run_with_profile(&profile, "/bin/cat", &key_pem),
+                "sibling ~/.docker/key.pem must remain unreadable"
+            );
+            assert!(
+                !run_with_profile(&profile, "/bin/ls", &docker),
+                "listing ~/.docker must remain denied"
+            );
+
+            // Explicit user deny on ~/.docker still wins over --docker-config.
+            let explicitly_denied = Config {
+                deny_paths: vec![docker.clone()],
+                ..config
+            };
+            let denied_profile =
+                generate_sbpl_profile(&explicitly_denied, &project);
+            assert!(
+                !run_with_profile(&denied_profile, "/bin/cat", &config_json),
+                "explicit --deny-path ~/.docker must override --docker-config"
+            );
+        } else {
+            let explicitly_denied = Config {
+                deny_paths: vec![docker.clone()],
+                ..config
+            };
+            let denied_profile =
+                generate_sbpl_profile(&explicitly_denied, &project);
+            assert_eq!(
+                denied_profile.matches(&allow).count(),
+                1,
+                "explicit --deny-path ~/.docker must suppress post-deny allow"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn regression_208_profile_grants_rw_map_whose_target_is_missing() {
+        // A tool that creates, locks and unlinks a fixed-path file finds it
+        // absent at launch. prepare_seatbelt_config keeps that map (#208);
+        // the profile must grant it too, or the tool gets EPERM.
+        let _env = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir()
+            .join(format!("ai-jail-seatbelt-208-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        // Canonical like the profile: /var -> /private/var on macOS.
+        let home = std::fs::canonicalize(&home).unwrap();
+        let project = std::fs::canonicalize(&project).unwrap();
+        let _home = EnvVarGuard::set("HOME", home.as_os_str());
+
+        let lock = home.join(".example-lock");
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            rw_maps: vec![lock.clone()],
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        for action in ["file-read*", "file-write*"] {
+            let rule =
+                format!("(allow {action} (subpath \"{}\"))", lock.display());
+            assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        }
+
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            assert!(
+                run_with_profile(&profile, "/usr/bin/touch", &lock),
+                "creating the mapped path must be allowed"
+            );
+            assert!(lock.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn claude_dir_is_readable_as_well_as_writable() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-claude-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let project = home.join("project");
+        let claude_dir = home.join(".claude-work");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        // Canonical like the profile: /var -> /private/var on macOS.
+        let home = std::fs::canonicalize(&home).unwrap();
+        let project = std::fs::canonicalize(&project).unwrap();
+        let claude_dir = std::fs::canonicalize(&claude_dir).unwrap();
+        let settings = claude_dir.join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let _home = EnvVarGuard::set("HOME", home.as_os_str());
+
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            claude_dir: Some(claude_dir.clone()),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        for action in ["file-read*", "file-write*"] {
+            let rule = format!(
+                "(allow {action} (subpath \"{}\"))",
+                claude_dir.display()
+            );
+            assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        }
+
+        // Lockdown grants neither, as before.
+        let lockdown = generate_sbpl_profile(
+            &Config {
+                lockdown: Some(true),
+                ..config.clone()
+            },
+            &project,
+        );
+        assert!(
+            !lockdown
+                .contains(&format!("(subpath \"{}\")", claude_dir.display())),
+            "lockdown must not grant --claude-dir:\n{lockdown}"
+        );
+
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            assert!(
+                run_with_profile(&profile, "/bin/cat", &settings),
+                "reading a file in --claude-dir must be allowed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn library_caches_is_readable_as_well_as_writable_without_private_home() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-library-caches-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let project = home.join("project");
+        let caches = home.join("Library/Caches");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(caches.join("tool")).unwrap();
+        // Canonical like the profile: /var -> /private/var on macOS.
+        let home = std::fs::canonicalize(&home).unwrap();
+        let project = std::fs::canonicalize(&project).unwrap();
+        let caches = std::fs::canonicalize(&caches).unwrap();
+        let entry = caches.join("tool/entry");
+        std::fs::write(&entry, "cached").unwrap();
+        let _home = EnvVarGuard::set("HOME", home.as_os_str());
+
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            private_home: Some(false),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        for action in ["file-read*", "file-write*"] {
+            let rule =
+                format!("(allow {action} (subpath \"{}\"))", caches.display());
+            assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        }
+
+        // Private home and lockdown grant neither, as before.
+        for other in [
+            Config {
+                private_home: Some(true),
+                ..config.clone()
+            },
+            Config {
+                lockdown: Some(true),
+                ..config.clone()
+            },
+        ] {
+            let other = generate_sbpl_profile(&other, &project);
+            assert!(
+                !other.contains(&format!("(subpath \"{}\")", caches.display())),
+                "~/Library/Caches must stay hidden:\n{other}"
+            );
+        }
+
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            assert!(
+                run_with_profile(&profile, "/bin/cat", &entry),
+                "reading a file in ~/Library/Caches must be allowed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn run_with_profile(profile: &str, prog: &str, arg: &Path) -> bool {
+        Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(profile)
+            .arg("--")
+            .arg(prog)
+            .arg(arg)
+            .output()
+            .expect("failed to run sandbox-exec")
+            .status
+            .success()
     }
 
     #[test]
@@ -2975,6 +3507,259 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A canonical temp dir holding a listening socket and, beside it, a
+    /// project dir, so no project grant covers the socket. The name stays
+    /// short: Darwin caps a Unix socket path at 104 bytes.
+    fn ssh_agent_fixture(
+        label: &str,
+    ) -> (PathBuf, PathBuf, PathBuf, std::os::unix::net::UnixListener) {
+        let root = std::env::temp_dir()
+            .join(format!("aj-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let socket = root.join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        (root.clone(), root.join("project"), socket, listener)
+    }
+
+    const SSH_USER_LOOKUP: &str = "(allow mach-lookup \
+         (global-name \"com.apple.system.opendirectoryd.libinfo\"))";
+
+    fn ssh_agent_rule(socket: &Path) -> String {
+        format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{}\")))",
+            socket.display()
+        )
+    }
+
+    /// Whether `profile` lets a child connect to the Unix socket at `path`.
+    fn connects_under_profile(profile: &str, path: &Path) -> bool {
+        Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", profile, "--", "/usr/bin/nc", "-U", "-w", "1"])
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("failed to run sandbox-exec")
+            .status
+            .success()
+    }
+
+    fn can_run_live_connect_check() -> bool {
+        Path::new("/usr/bin/sandbox-exec").is_file()
+            && Path::new("/usr/bin/nc").is_file()
+            && !already_sandboxed()
+    }
+
+    #[test]
+    fn ssh_grants_the_agent_socket_and_user_lookup() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let (root, project, socket, _listener) = ssh_agent_fixture("ssh");
+        let _sock = EnvVarGuard::set("SSH_AUTH_SOCK", &socket);
+        let ssh = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            ssh: Some(true),
+            ..Config::default()
+        };
+        let rule = ssh_agent_rule(&socket);
+        let child_sock = |config: &Config| {
+            build(config, &project, false, None, None)
+                .unwrap()
+                .get_envs()
+                .find(|(key, _)| *key == "SSH_AUTH_SOCK")
+                .and_then(|(_, value)| value.map(|v| v.to_os_string()))
+        };
+
+        let profile = generate_sbpl_profile(&ssh, &project);
+        assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        assert_eq!(child_sock(&ssh).as_deref(), Some(socket.as_os_str()));
+
+        let no_ssh = Config {
+            ssh: Some(false),
+            ..ssh.clone()
+        };
+        let denied = Config {
+            deny_paths: vec![socket.clone()],
+            ..ssh.clone()
+        };
+        // (label, config, whether OpenSSH's user lookup is still allowed)
+        for (label, config, lookup) in [
+            ("no --ssh", no_ssh.clone(), false),
+            (
+                "lockdown",
+                Config {
+                    lockdown: Some(true),
+                    ..ssh.clone()
+                },
+                false,
+            ),
+            (
+                "browser",
+                Config {
+                    browser_profile: Some("soft".into()),
+                    ..ssh.clone()
+                },
+                false,
+            ),
+            ("deny-path", denied.clone(), true),
+        ] {
+            let other = generate_sbpl_profile(&config, &project);
+            assert!(!other.contains(&rule), "{label}");
+            assert_eq!(other.contains(SSH_USER_LOOKUP), lookup, "{label}");
+            assert_eq!(child_sock(&config), None, "{label}");
+        }
+        assert!(profile.contains(SSH_USER_LOOKUP));
+        {
+            let _unset = EnvVarGuard::remove("SSH_AUTH_SOCK");
+            let without_agent = generate_sbpl_profile(&ssh, &project);
+            assert!(without_agent.contains(SSH_USER_LOOKUP));
+            assert!(!without_agent.contains("remote unix-socket"));
+
+            // Selected-key SSH sets a launch-scoped SSH_AUTH_SOCK runtime entry
+            // while keeping `ssh = false`; it also needs OpenSSH user lookup
+            // outside lockdown and browser mode, and must not duplicate the
+            // rule when Codex already emitted it.
+            let runtime_sock = format!(
+                "SSH_AUTH_SOCK=/tmp/ai-jail-ssh-{}-1/agent.sock",
+                std::process::id()
+            );
+            let selected_key = Config {
+                ssh: Some(false),
+                network: Some(true),
+                env_pass: vec![runtime_sock.clone()],
+                ..ssh.clone()
+            };
+            let selected_profile =
+                generate_sbpl_profile(&selected_key, &project);
+            assert_eq!(selected_profile.matches(SSH_USER_LOOKUP).count(), 1);
+            for blocked in [
+                Config {
+                    lockdown: Some(true),
+                    ..selected_key.clone()
+                },
+                Config {
+                    browser_profile: Some("soft".into()),
+                    ..selected_key.clone()
+                },
+            ] {
+                let blocked_profile = generate_sbpl_profile(&blocked, &project);
+                assert!(!blocked_profile.contains(SSH_USER_LOOKUP));
+            }
+            let codex_ssh = Config {
+                command: vec!["codex".into()],
+                ..ssh.clone()
+            };
+            let codex_profile = generate_sbpl_profile(&codex_ssh, &project);
+            assert_eq!(
+                codex_profile
+                    .matches("com.apple.system.opendirectoryd.libinfo")
+                    .count(),
+                1
+            );
+        }
+
+        // The default network posture is offline, so only the socket rule
+        // can let the connect through.
+        if can_run_live_connect_check() {
+            assert!(
+                connects_under_profile(&profile, &socket),
+                "--ssh must reach the agent socket under sandbox-exec"
+            );
+            for (label, config) in
+                [("no --ssh", &no_ssh), ("deny-path", &denied)]
+            {
+                assert!(
+                    !connects_under_profile(
+                        &generate_sbpl_profile(config, &project),
+                        &socket
+                    ),
+                    "{label}: the agent socket must stay closed"
+                );
+            }
+            // ssh exits with "No user exists for uid N" when the user lookup
+            // is denied. `-F /dev/null` keeps the host's ssh config out.
+            let run_ssh = |profile: &str| {
+                Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", profile, "--", "/usr/bin/ssh", "-F"])
+                    .args(["/dev/null", "-G", "example.com"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .expect("failed to run sandbox-exec")
+            };
+            if Path::new("/usr/bin/ssh").is_file() {
+                let with = run_ssh(&profile);
+                assert!(
+                    with.status.success(),
+                    "ssh must start with --ssh: {}",
+                    String::from_utf8_lossy(&with.stderr)
+                );
+                let without =
+                    run_ssh(&generate_sbpl_profile(&no_ssh, &project));
+                assert!(!without.status.success());
+                assert!(
+                    String::from_utf8_lossy(&without.stderr)
+                        .contains("No user exists"),
+                    "the user lookup must stay closed without --ssh"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ssh_agent_socket_reached_through_symlinks() {
+        // Agents such as 1Password are often reached through a symlinked
+        // SSH_AUTH_SOCK. `resolve_ssh_agent` resolves the symlink chain and
+        // forwards the canonical socket path to both Seatbelt and the child.
+        let _env = ENV_LOCK.lock().unwrap();
+        let (root, project, socket, _listener) = ssh_agent_fixture("ssh-ln");
+        let links = root.join("l");
+        std::fs::create_dir(&links).unwrap();
+        let (outer, inner) = (links.join("a"), links.join("b"));
+        std::os::unix::fs::symlink(&socket, &inner).unwrap();
+        std::os::unix::fs::symlink("b", &outer).unwrap();
+        let _sock = EnvVarGuard::set("SSH_AUTH_SOCK", &outer);
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            ssh: Some(true),
+            ..Config::default()
+        };
+
+        let profile = generate_sbpl_profile(&config, &project);
+        let rule = ssh_agent_rule(&socket);
+        assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        let child_sock = build(&config, &project, false, None, None)
+            .unwrap()
+            .get_envs()
+            .find(|(key, _)| *key == "SSH_AUTH_SOCK")
+            .and_then(|(_, value)| value.map(OsStr::to_os_string));
+        assert_eq!(child_sock.as_deref(), Some(socket.as_os_str()));
+
+        // A deny on the links wins even though the socket sits elsewhere.
+        let denied = Config {
+            deny_paths: vec![links.clone()],
+            ..config.clone()
+        };
+        let denied_profile = generate_sbpl_profile(&denied, &project);
+        assert!(!denied_profile.contains(&rule), "{denied_profile}");
+
+        if can_run_live_connect_check() {
+            assert!(
+                connects_under_profile(&profile, &socket),
+                "--ssh must reach the resolved agent socket"
+            );
+            assert!(
+                !connects_under_profile(&denied_profile, &socket),
+                "a deny-path on the links must keep the agent closed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn codex_build_prepends_private_ps_helper_to_path() {
         let _env = ENV_LOCK.lock().unwrap();
@@ -3011,12 +3796,17 @@ mod tests {
         };
         let project = PathBuf::from("/tmp/test-project");
         let profile = generate_sbpl_profile(&config, &project);
-        assert!(profile.contains(
-            "(deny file-read* (subpath \"/tmp/test-project/.env\"))"
-        ));
-        assert!(profile.contains(
-            "(deny file-write* (subpath \"/tmp/test-project/.env\"))"
-        ));
+        let env_path = sbpl_path(&project.join(".env"));
+        assert!(
+            profile.contains(&format!(
+                "(deny file-read* (subpath \"{env_path}\"))"
+            ))
+        );
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (subpath \"{env_path}\"))"
+            ))
+        );
     }
 
     #[test]
@@ -3174,10 +3964,10 @@ mod tests {
         let profile = generate_sbpl_profile(&config, &project);
         assert!(!profile.contains("(allow network-outbound)"));
         assert!(!profile.contains("(allow file-read*)\n"));
-        assert!(
-            profile
-                .contains("(allow file-read* (subpath \"/tmp/test-project\"))")
-        );
+        assert!(profile.contains(&format!(
+            "(allow file-read* (subpath \"{}\"))",
+            sbpl_path(&project)
+        )));
         // Lockdown should have no path-based write allowances (project, dotfiles, tmp)
         // but still allows device writes (/dev/null etc.) and PTY writes
         assert!(profile.contains("no host file-write allowances"));
@@ -3213,6 +4003,13 @@ mod tests {
     }
 
     #[test]
+    fn sbpl_regex_keeps_quote_backslash_and_newline_in_a_path() {
+        let filter =
+            sbpl_regex(&format!("^{}$", sbpl_regex_escape("/a\"b\\c.d\ne")));
+        assert_eq!(filter, "(regex \"^/a\\\"b\\\\\\\\c\\\\.d\\ne$\")");
+    }
+
+    #[test]
     fn atomic_paths_gets_bounded_atomic_write_rules() {
         let _env = ENV_LOCK.lock().unwrap();
         use std::fs;
@@ -3236,7 +4033,8 @@ mod tests {
 
         let canonical = canonicalize_or_keep(&claude_json);
         let path_str = canonical.to_string_lossy();
-        let regex_escaped = sbpl_regex_escape(&path_str);
+        // The regex is a plain SBPL string, so its backslashes are doubled.
+        let regex_escaped = sbpl_escape(&sbpl_regex_escape(&path_str));
 
         let _ = fs::remove_dir_all(&fake_home);
 
@@ -3247,8 +4045,8 @@ mod tests {
             ".claude.json must have a literal write rule"
         );
         let bounded = format!(
-            "(allow file-write* (regex #\"^{regex_escaped}\
-             (\\.tmp\\.[0-9]+\\.[0-9a-f]+|\\.lock)$\"))"
+            "(allow file-write* (regex \"^{regex_escaped}\
+             (\\\\.tmp\\\\.[0-9]+\\\\.[0-9a-f]+|\\\\.lock)$\"))"
         );
         assert!(
             profile.contains(&bounded),
@@ -3258,10 +4056,119 @@ mod tests {
         // .claude.json.bak — the regex must be anchored at both ends.
         assert!(
             !profile.contains(&format!(
-                "(allow file-write* (regex #\"^{regex_escaped}\"))"
+                "(allow file-write* (regex \"^{regex_escaped}\"))"
             )),
             "regex must not be an unbounded prefix"
         );
+    }
+
+    #[test]
+    fn ssh_agent_launch_uses_the_validated_socket() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        use std::process::Stdio;
+
+        let _env = ENV_LOCK.lock().unwrap();
+        let fixture = devin_state_fixture("ssh");
+        let socket = fixture.root.join("a.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let links = fixture.home.join(".links");
+        std::fs::create_dir(&links).unwrap();
+        symlink(&socket, links.join("sock")).unwrap();
+        let alias = fixture.root.join("alias");
+        symlink(&links, &alias).unwrap();
+        let host_socket = alias.join("sock");
+        let _home = EnvVarGuard::set("HOME", &fixture.home);
+        let _agent = EnvVarGuard::set("SSH_AUTH_SOCK", &host_socket);
+        let config = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            ssh: Some(true),
+            network: Some(false),
+            ..Config::default()
+        };
+        let rule = format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{}\")))",
+            sbpl_path(&socket)
+        );
+        let child_agent = |config: &Config| {
+            build(config, &fixture.project_dir, false, None, None)
+                .unwrap()
+                .get_envs()
+                .find(|(key, _)| *key == "SSH_AUTH_SOCK")
+                .and_then(|(_, value)| value.map(OsStr::to_os_string))
+        };
+
+        let profile = generate_sbpl_profile(&config, &fixture.project_dir);
+        assert!(profile.contains(&rule));
+        assert_eq!(child_agent(&config).as_deref(), Some(socket.as_os_str()));
+        assert!(profile.contains("com.apple.system.opendirectoryd.libinfo"));
+
+        if !already_sandboxed() && Path::new("/usr/bin/nc").is_file() {
+            let status = Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, "--", "/usr/bin/nc", "-U", "-w", "1"])
+                .arg(&socket)
+                .stdin(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "cannot connect to the synthetic SSH agent"
+            );
+        }
+
+        for restricted in [
+            Config {
+                ssh: Some(false),
+                ..config.clone()
+            },
+            Config {
+                lockdown: Some(true),
+                ..config.clone()
+            },
+            Config {
+                browser_profile: Some("soft".into()),
+                ..config.clone()
+            },
+            Config {
+                deny_paths: vec![socket.clone()],
+                ..config.clone()
+            },
+            Config {
+                mask: vec![alias.clone()],
+                ..config.clone()
+            },
+            Config {
+                hide_dotdirs: vec!["links".into()],
+                ..config.clone()
+            },
+        ] {
+            let profile =
+                generate_sbpl_profile(&restricted, &fixture.project_dir);
+            assert!(!profile.contains(&rule), "{restricted:?}");
+            assert_eq!(child_agent(&restricted), None);
+        }
+
+        let ordinary_file = fixture.root.join("file");
+        std::fs::write(&ordinary_file, "").unwrap();
+        for invalid in [
+            &ordinary_file,
+            &fixture.root.join("missing"),
+            Path::new("a.sock"),
+        ] {
+            let _agent = EnvVarGuard::set("SSH_AUTH_SOCK", invalid);
+            let profile = generate_sbpl_profile(&config, &fixture.project_dir);
+            assert!(!profile.contains("; Host SSH agent (--ssh)"));
+            assert_eq!(child_agent(&config), None);
+        }
+    }
+
+    #[test]
+    fn nested_sandbox_fails_fast_but_dry_run_only_warns() {
+        assert_eq!(nested_decision(false, false), Ok(None));
+        assert_eq!(nested_decision(false, true), Ok(None));
+        let err = nested_decision(true, false).unwrap_err();
+        assert!(err.contains("already running inside a macOS sandbox"));
+        assert_eq!(nested_decision(true, true), Ok(Some(NESTED_MSG)));
     }
 
     #[test]
@@ -3382,6 +4289,368 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn absent_ro_and_overlay_maps_still_emit_write_denies_after_project_allow()
+    {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-absent-ro-map-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_project = root.join("real-project");
+        let link_project = root.join("link-project");
+        std::fs::create_dir_all(&real_project).unwrap();
+        std::os::unix::fs::symlink(&real_project, &link_project).unwrap();
+        let _home = EnvVarGuard::set("HOME", &root);
+
+        let absent_ro = link_project.join("absent.ro");
+        let absent_overlay = link_project.join("absent-vendor");
+        let absent_deny = link_project.join("nested/blocked");
+        let config = Config {
+            ro_maps: vec![absent_ro],
+            overlay_maps: vec![absent_overlay],
+            deny_paths: vec![absent_deny],
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &link_project);
+        let canonical_project = std::fs::canonicalize(&real_project).unwrap();
+
+        let allow_project = format!(
+            "(allow file-write* (subpath \"{}\"))",
+            sbpl_escape(canonical_project.to_string_lossy().as_ref())
+        );
+        let deny_ro = format!(
+            "(deny file-write* (subpath \"{}\"))",
+            sbpl_escape(
+                canonical_project
+                    .join("absent.ro")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        let deny_overlay = format!(
+            "(deny file-write* (subpath \"{}\"))",
+            sbpl_escape(
+                canonical_project
+                    .join("absent-vendor")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        let deny_nested_read = format!(
+            "(deny file-read* (subpath \"{}\"))",
+            sbpl_escape(
+                canonical_project
+                    .join("nested/blocked")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        let deny_nested_write = format!(
+            "(deny file-write* (subpath \"{}\"))",
+            sbpl_escape(
+                canonical_project
+                    .join("nested/blocked")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+
+        let allow_at = profile
+            .find(&allow_project)
+            .expect("project write allowance present");
+        let deny_ro_at = profile
+            .find(&deny_ro)
+            .expect("absent ro_map write deny present on canonical target");
+        let deny_overlay_at = profile.find(&deny_overlay).expect(
+            "absent overlay_map write deny present on canonical target",
+        );
+        assert!(deny_ro_at > allow_at);
+        assert!(deny_overlay_at > allow_at);
+        assert!(profile.contains(&deny_nested_read));
+        assert!(profile.contains(&deny_nested_write));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protect_git_metadata_denies_hooks_config_and_gitmodules_while_keeping_objects_writable()
+     {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-protect-git-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+        std::fs::write(project.join(".git/config"), "[core]\n").unwrap();
+        let _home = EnvVarGuard::set("HOME", &root);
+
+        let default_profile =
+            generate_sbpl_profile(&Config::default(), &project);
+        assert!(
+            !default_profile.contains("--protect-git-metadata"),
+            "default profile must not enable git metadata write protection"
+        );
+
+        let config = Config {
+            protect_git_metadata: Some(true),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &project);
+        let canonical = std::fs::canonicalize(&project).unwrap();
+        let allow_project = format!(
+            "(allow file-write* (subpath \"{}\"))",
+            sbpl_escape(canonical.to_string_lossy().as_ref())
+        );
+        let allow_at = profile.find(&allow_project).expect("project allow");
+        let deny_at = profile
+            .find("; Git metadata write protection (--protect-git-metadata)")
+            .expect("git metadata protection section");
+        assert!(deny_at > allow_at);
+
+        let proj_regex =
+            sbpl_regex_escape(canonical.to_string_lossy().as_ref());
+        let proj_regex = proj_regex.trim_end_matches('/');
+        for expected in [
+            sbpl_regex(&format!("^{proj_regex}/(.*/)?\\.git$")),
+            sbpl_regex(&format!("^{proj_regex}/(.*/)?\\.git/commondir$")),
+            sbpl_regex(&format!("^{proj_regex}/(.*/)?\\.git/hooks(/.*)?$")),
+            sbpl_regex(&format!(
+                "^{proj_regex}/(.*/)?\\.git/config(\\.worktree)?$"
+            )),
+            sbpl_regex(&format!("^{proj_regex}/(.*/)?\\.gitmodules$")),
+        ] {
+            assert!(
+                profile.contains(&expected),
+                "missing {expected} in:\n{profile}"
+            );
+        }
+
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            let output = Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-p",
+                    &profile,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "set -eu; \
+                     if (printf x > .git/hooks/pre-commit) 2>/dev/null; then exit 10; fi; \
+                     if (printf x >> .git/config) 2>/dev/null; then exit 11; fi; \
+                     if (printf x > .gitmodules) 2>/dev/null; then exit 12; fi; \
+                     if (printf '../evil\\n' > .git/commondir) 2>/dev/null; then exit 13; fi; \
+                     if /bin/mv .git .git.bak 2>/dev/null; then exit 14; fi; \
+                     printf blob > .git/objects/probe; \
+                     printf idx > .git/index.lock; \
+                     /bin/mv .git/index.lock .git/index; \
+                     /bin/cat .git/config >/dev/null",
+                ])
+                .current_dir(&canonical)
+                .output()
+                .expect("sandbox-exec");
+            assert!(
+                output.status.success(),
+                "status={:?}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!canonical.join(".git/hooks/pre-commit").exists());
+            assert!(!canonical.join(".git/commondir").exists());
+            assert!(!canonical.join(".gitmodules").exists());
+            assert!(!canonical.join(".git.bak").exists());
+            assert_eq!(
+                std::fs::read_to_string(canonical.join(".git/config")).unwrap(),
+                "[core]\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(canonical.join(".git/objects/probe"))
+                    .unwrap(),
+                "blob"
+            );
+            assert_eq!(
+                std::fs::read_to_string(canonical.join(".git/index")).unwrap(),
+                "idx"
+            );
+
+            // Linked-worktree checkout: regular `.git` pointer file cannot be
+            // overwritten, unlinked, or renamed even without `--worktree`.
+            let wt = root.join("linked-wt");
+            std::fs::create_dir_all(&wt).unwrap();
+            let wt_canonical = std::fs::canonicalize(&wt).unwrap();
+            let pointer = format!(
+                "gitdir: {}\n",
+                canonical.join(".git/worktrees/linked-wt").display()
+            );
+            std::fs::write(wt_canonical.join(".git"), &pointer).unwrap();
+            let wt_profile = generate_sbpl_profile(&config, &wt_canonical);
+            let wt_output = Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-p",
+                    &wt_profile,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "set -eu; \
+                     if (printf 'gitdir: evil\\n' > .git) 2>/dev/null; then exit 20; fi; \
+                     if /bin/rm .git 2>/dev/null; then exit 21; fi; \
+                     if /bin/mv .git .git.old 2>/dev/null; then exit 22; fi; \
+                     printf ok > tracked.txt",
+                ])
+                .current_dir(&wt_canonical)
+                .output()
+                .expect("sandbox-exec");
+            assert!(
+                wt_output.status.success(),
+                "status={:?}, stderr={}",
+                wt_output.status,
+                String::from_utf8_lossy(&wt_output.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(wt_canonical.join(".git")).unwrap(),
+                pointer
+            );
+            assert_eq!(
+                std::fs::read_to_string(wt_canonical.join("tracked.txt"))
+                    .unwrap(),
+                "ok"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protect_git_metadata_holds_with_quote_or_newline_in_project_path() {
+        // The rules are regexes built from the project path. They used to
+        // be raw #"..." literals: a `"` ended the literal early, so the
+        // profile failed to compile, and a newline or tab went in as `\n`
+        // or `\t`, which the regex reads as a plain `n` or `t`, so the
+        // rules missed and `.git/hooks` stayed writable.
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-seatbelt-special-project-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _home = EnvVarGuard::set("HOME", &root);
+        let config = Config {
+            protect_git_metadata: Some(true),
+            ..Config::default()
+        };
+
+        for (name, in_profile) in [
+            ("quote\"and\\backslash", "quote\\\"and\\\\\\\\backslash/"),
+            ("new\nline\ttab", "new\\nline\\ttab/"),
+        ] {
+            let project = root.join(name);
+            std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+            let profile = generate_sbpl_profile(&config, &project);
+            assert!(
+                profile.contains(&format!(
+                    "{in_profile}(.*/)?\\\\.git/hooks(/.*)?$\")"
+                )),
+                "{profile}"
+            );
+
+            if Path::new("/usr/bin/sandbox-exec").is_file()
+                && !already_sandboxed()
+            {
+                let canonical = std::fs::canonicalize(&project).unwrap();
+                let output = Command::new("/usr/bin/sandbox-exec")
+                    .args([
+                        "-p",
+                        &profile,
+                        "--",
+                        "/bin/sh",
+                        "-c",
+                        "set -eu; \
+                         if (printf x > .git/hooks/pre-commit) 2>/dev/null; then exit 10; fi; \
+                         printf ok > probe",
+                    ])
+                    .current_dir(&canonical)
+                    .output()
+                    .expect("sandbox-exec");
+                assert!(
+                    output.status.success(),
+                    "{name:?}: status={:?}, stderr={}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(!canonical.join(".git/hooks/pre-commit").exists());
+                assert_eq!(
+                    std::fs::read_to_string(canonical.join("probe")).unwrap(),
+                    "ok"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn protect_git_metadata_holds_with_quote_or_newline_in_worktree_paths() {
+        // Linked worktree git dirs get the same regex rules as the project.
+        let _lock = ENV_LOCK.lock().unwrap();
+        let fixture = linked_worktree_fixture("seatbelt-protect-wt-\"q\nnl");
+        let _home = EnvVarGuard::set("HOME", &fixture.root);
+        let config = Config {
+            protect_git_metadata: Some(true),
+            no_worktree: Some(false),
+            ..Config::default()
+        };
+        let profile = generate_sbpl_profile(&config, &fixture.project_dir);
+        for dir in [&fixture.git_dir, &fixture.common_dir] {
+            let hooks = sbpl_regex(&format!(
+                "^{}/hooks(/.*)?$",
+                sbpl_regex_escape(dir.to_string_lossy().as_ref())
+            ));
+            assert!(profile.contains(&hooks), "{profile}");
+        }
+
+        if Path::new("/usr/bin/sandbox-exec").is_file() && !already_sandboxed()
+        {
+            let output = Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-p",
+                    &profile,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "set -eu; \
+                     for d in \"$1\" \"$2\"; do \
+                     if /bin/mkdir \"$d/hooks\" 2>/dev/null; then exit 10; fi; \
+                     if (printf x > \"$d/config\") 2>/dev/null; then exit 11; fi; \
+                     done; \
+                     printf ok > \"$1/HEAD\"",
+                    "sh",
+                    fixture.git_dir.to_str().unwrap(),
+                    fixture.common_dir.to_str().unwrap(),
+                ])
+                .current_dir(&fixture.project_dir)
+                .output()
+                .expect("sandbox-exec");
+            assert!(
+                output.status.success(),
+                "status={:?}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for dir in [&fixture.git_dir, &fixture.common_dir] {
+                assert!(!dir.join("hooks").exists());
+                assert!(!dir.join("config").exists());
+            }
+            assert_eq!(
+                std::fs::read_to_string(fixture.git_dir.join("HEAD")).unwrap(),
+                "ok"
+            );
+        }
     }
 
     #[test]
@@ -4001,7 +5270,7 @@ mod tests {
     fn read_paths_include_project() {
         let project = PathBuf::from("/tmp/test-project");
         let paths = macos_read_paths(&Config::default(), &project);
-        assert!(paths.contains(&project));
+        assert!(paths.contains(&canonicalize_or_keep(&project)));
     }
 
     #[test]

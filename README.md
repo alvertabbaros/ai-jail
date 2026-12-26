@@ -72,7 +72,9 @@ group-writable store without the sticky bit is refused, because a group member
 could then replace the binary. A single-user store owned by the invoking user
 does not qualify either.
 macOS uses Apple's deprecated `/usr/bin/sandbox-exec` interface. Windows is not
-supported; use WSL2 and the Linux backend inside it.
+supported; use WSL2 and the Linux backend inside it. On WSL2, `--gpu`
+passes through `/dev/dxg` when the device is available. The WSL2 GPU driver
+and its userspace libraries must already work in the distribution.
 
 ## Quick start
 
@@ -189,8 +191,8 @@ ai-jail devin --permission-mode dangerous
 
 - **Private home** — the agent gets a fresh tmpfs `$HOME`, not your host
   home.
-- **Approved agent/harness auth (`agent_state`):** when selected during
-  setup (or enabled explicitly), the invoked harness's own
+- **Agent/harness auth (`agent_state`):** on by default for known harnesses
+  (unless `--no-agent-state` or `--lockdown`); the invoked harness's own
   credential/state dir (for example `~/.claude`, `~/.codex`,
   `~/.kimi`, `~/.gemini`, `~/.kiro`) is mounted **read-write** so it starts
   pre-authenticated instead of asking you to log in every session; its
@@ -200,7 +202,11 @@ ai-jail devin --permission-mode dangerous
   those credentials for the life of the launch. First-time interactive
   onboarding preselects this as part of `For developers`; review or disable it
   before saving if you want a logged-out jail. `--no-agent-state` forces an
-  isolated, logged-out run.
+  isolated, logged-out run. The jail shares the host's sign-in, so signing
+  out inside it (Claude Code `/logout`) signs the host out too; per its
+  2.1.348 changelog, Claude Code in a container that mounts
+  `.credentials.json` also erases the host's saved plugin secrets. Sign out
+  on the host, or use `--no-agent-state` for a jail with its own login.
 - **Approved dev toolchains (`--toolchains`):** persistent, jail-owned dependency
   caches (cargo/npm/go/maven/...), the Rust toolchain mapped read-only,
   and, when the network posture is otherwise unset, filtered egress to
@@ -236,35 +242,35 @@ known model API's filtered egress in the visible `For developers` preset. The
 full host GitHub token is also preselected and visibly OPEN; final confirmation
 is required. Completed profiles retain their saved choices.
 
-| Flag pair                                                  | Effect and security consequence                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--network` / `--no-network`                               | Enables/disables unrestricted network. `--network` permits full network exfiltration of any readable data.                                                                                                                                                                                                                                                                                                                                  |
-| `--gpu` / `--no-gpu`                                       | Enables/disables GPU device access.                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `--display` / `--no-display`                               | Enables/disables display access. Only the validated Wayland socket is mounted; ai-jail never mounts all of `XDG_RUNTIME_DIR`. X11 is separate (`--x11`).                                                                                                                                                                                                                                                                                    |
-| `--x11` / `--no-x11`                                       | Enables/disables X11 separately. X11 access permits keylogging and screenshots.                                                                                                                                                                                                                                                                                                                                                             |
-| `--audio` / `--no-audio`                                   | Enables/disables host audio (Linux only). Binds the validated PipeWire/PulseAudio sockets in `XDG_RUNTIME_DIR` plus `/dev/snd`; anything in the sandbox can record and play audio while enabled.                                                                                                                                                                                                                                            |
-| `--kvm` / `--no-kvm`                                       | Enables/disables `/dev/kvm` (Linux only) for hardware-accelerated VMs; exposes the host kernel's KVM ioctl interface. No `/dev/net/tun` or vhost devices; guests get only the sandbox's network.                                                                                                                                                                                                                                            |
-| `--host-shm` / `--no-host-shm`                             | Enables/disables host `/dev/shm`; enabling it opens host cross-process IPC.                                                                                                                                                                                                                                                                                                                                                                 |
-| `--terminal-passthrough` / `--no-terminal-passthrough`     | Enables/disables raw terminal forwarding. Output is filtered through a VT parser by default (window titles still pass, as printable text only); raw forwarding exposes terminal clipboard, query, and parser surface.                                                                                                                                                                                                                       |
-| `--terminal-appearance` / `--no-terminal-appearance`       | Off by default. In the interactive ai-jail PTY, permits OSC 11 background-color queries and replies, a DA1 terminal-identity query and reply (including the Kitty trailing-semicolon form), and Mode 2031 support probing, enable/disable, and light/dark appearance notifications. Separate from raw terminal passthrough: it does not enable clipboard or unrelated terminal queries, and has no effect for non-TTY or `--exec` launches. |
-| `--agent-state` / `--no-agent-state`                       | The raw CLI/config default is off; first-run `For developers` preselects it visibly. When approved or passed explicitly, mounts the invoked command's credential state read-write (for example `~/.claude`, `~/.codex`) and copies its known API-key environment variable when set. Anything in the jail can use those credentials. `--no-agent-state` forces an isolated, logged-out run; `--lockdown` disables the grant.                 |
-| `--inherit-env` / `--no-inherit-env`                       | Default is a minimal environment allowlist. `--inherit-env` passes the full parent environment, secrets included.                                                                                                                                                                                                                                                                                                                           |
-| `--update-check` / `--no-update-check`                     | Enables the status bar's outbound GitHub version check, run in a background thread while the interactive status bar is active (default off; all other launches make no network requests).                                                                                                                                                                                                                                                   |
-| `--macos-host-ipc` / `--no-macos-host-ipc`                 | Enables/disables macOS Mach, IOKit, and host IPC exposure.                                                                                                                                                                                                                                                                                                                                                                                  |
-| `--macos-chromium` / `--no-macos-chromium`                 | Enables/disables Chromium's own Mach rendezvous service on macOS (needed by headless Chromium and Playwright).                                                                                                                                                                                                                                                                                                                              |
-| `--macos-trustd` / `--no-macos-trustd`                     | Enables/disables only macOS `trustd` lookup so TLS clients like `gh` can verify certificates, without `--macos-host-ipc`.                                                                                                                                                                                                                                                                                                                   |
-| `--macos-pasteboard` / `--no-macos-pasteboard`             | Enables/disables native macOS clipboard read/write (text and images) through only `com.apple.pasteboard.1` and `com.apple.lsd.mapdb`; default off. Does not enable broad host IPC.                                                                                                                                                                                                                                                          |
-| `--allow-pty` / `--no-allow-pty`                           | Allows opening PTY slave nodes allocated at runtime on macOS, for tools that spawn their own pseudo-terminals (`expect`, terminal multiplexers, `xcodebuild` driving an iOS Simulator). Grants every `/dev/ttys*`, so off by default and dropped under `--lockdown`; still far narrower than the `rw_maps = ["/dev"]` workaround. No effect on Linux (issue #209).                                                                          |
-| `--allow-loopback-listen` / `--no-allow-loopback-listen`   | Allows binding and listening on loopback under filtered egress on macOS, for tools that start a local `127.0.0.1` server, without dropping egress filtering the way `--network` would. Off by default, dropped under `--lockdown`. No effect on Linux (issue #213).                                                                                                                                                                         |
-| `--allow-loopback-connect` / `--no-allow-loopback-connect` | **OPEN, macOS only.** Allows outbound connections to ALL services on the host loopback interface, on every port. Off by default, trusted config/CLI only, and disabled by `--lockdown`. On Linux it is accepted for cross-platform config compatibility but has no effect. Prefer `--forward-port PORT` when one known service is sufficient.                                                                                               |
-| `--worktree` / `--no-worktree`                             | Enables/disables validated linked-worktree metadata. When enabled, the per-worktree git dir and the shared common dir are writable so the agent can commit; `--lockdown` keeps both read-only.                                                                                                                                                                                                                                              |
-| `--private-home` / `--no-private-home`                     | Enables/disables the default private home. Disabling it is broad host-home access.                                                                                                                                                                                                                                                                                                                                                          |
-| `--toolchains` / `--no-toolchains`                         | The raw CLI/config default is on; first-run `For developers` also shows it selected (Linux only; issue #148). It persists dependency caches (cargo/npm/go/maven/...) in a jail-owned store and maps toolchain binaries read-only; when network posture is otherwise unset, it also allows filtered egress to package registries. `--no-toolchains` disables both; `--lockdown` disables the grant; no effect on macOS.                      |
-| `--github` / `--no-github`                                 | **OPEN.** Shares gh configuration read-only and the active github.com token from the host. The raw CLI/config baseline is off; first-run `For developers` preselects it visibly and requires final OPEN confirmation. Sandboxed programs can act with the token's complete authority. Prefer repository-scoped `ai-jail forge setup`.                                                                                                       |
-| `--aws` / `--no-aws`                                       | Enables/disables read-only `~/.aws`. Off by default; anything in the sandbox can then act as you on AWS.                                                                                                                                                                                                                                                                                                                                    |
-| `--kube` / `--no-kube`                                     | Enables/disables read-only `~/.kube`. Off by default; anything in the sandbox can then act as you against your clusters.                                                                                                                                                                                                                                                                                                                    |
-| `--gcloud` / `--no-gcloud`                                 | Enables/disables read-only `~/.config/gcloud`. Off by default; anything in the sandbox can then act as you on GCP.                                                                                                                                                                                                                                                                                                                          |
-| `--docker-config` / `--no-docker-config`                   | Enables/disables read-only `~/.docker/config.json`. Off by default; anything in the sandbox can then push/pull as you against your registries.                                                                                                                                                                                                                                                                                              |
+| Flag pair                                                  | Effect and security consequence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--network` / `--no-network`                               | Enables/disables unrestricted network. `--network` permits full network exfiltration of any readable data.                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `--gpu` / `--no-gpu`                                       | Enables/disables GPU device access.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `--display` / `--no-display`                               | Enables/disables display access. Only the validated Wayland socket is mounted; ai-jail never mounts all of `XDG_RUNTIME_DIR`. X11 is separate (`--x11`).                                                                                                                                                                                                                                                                                                                                                                                          |
+| `--x11` / `--no-x11`                                       | Enables/disables X11 separately. X11 access permits keylogging and screenshots.                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `--audio` / `--no-audio`                                   | Enables/disables host audio (Linux only). Binds the validated PipeWire/PulseAudio sockets in `XDG_RUNTIME_DIR` plus `/dev/snd`; anything in the sandbox can record and play audio while enabled.                                                                                                                                                                                                                                                                                                                                                  |
+| `--kvm` / `--no-kvm`                                       | Enables/disables `/dev/kvm` (Linux only) for hardware-accelerated VMs; exposes the host kernel's KVM ioctl interface. No `/dev/net/tun` or vhost devices; guests get only the sandbox's network.                                                                                                                                                                                                                                                                                                                                                  |
+| `--host-shm` / `--no-host-shm`                             | Enables/disables host `/dev/shm`; enabling it opens host cross-process IPC.                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `--terminal-passthrough` / `--no-terminal-passthrough`     | Enables/disables raw terminal forwarding. Output is filtered through a VT parser by default (window titles still pass, as printable text only); raw forwarding exposes terminal clipboard, query, and parser surface.                                                                                                                                                                                                                                                                                                                             |
+| `--terminal-appearance` / `--no-terminal-appearance`       | Off by default. In the interactive ai-jail PTY, permits OSC 11 background-color queries and replies, a DA1 terminal-identity query and reply (including the Kitty trailing-semicolon form), and Mode 2031 support probing, enable/disable, and light/dark appearance notifications. Separate from raw terminal passthrough: it does not enable clipboard or unrelated terminal queries, and has no effect for non-TTY or `--exec` launches.                                                                                                       |
+| `--agent-state` / `--no-agent-state`                       | When unset, it is on for known harness commands (for example `claude`, `codex`) and off under `--lockdown`; first-run `For developers` also preselects it visibly, and a first run with no terminal applies restricted defaults (off, not saved). It mounts the invoked command's credential state read-write (for example `~/.claude`, `~/.codex`) and copies its known API-key environment variable when set. Anything in the jail can use those credentials. `--no-agent-state` (or `agent_state = false`) forces an isolated, logged-out run. |
+| `--inherit-env` / `--no-inherit-env`                       | Default is a minimal environment allowlist. `--inherit-env` passes the full parent environment, secrets included.                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `--update-check` / `--no-update-check`                     | Enables the status bar's outbound GitHub version check, run in a background thread while the interactive status bar is active (default off; all other launches make no network requests).                                                                                                                                                                                                                                                                                                                                                         |
+| `--macos-host-ipc` / `--no-macos-host-ipc`                 | Enables/disables macOS Mach, IOKit, and host IPC exposure.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `--macos-chromium` / `--no-macos-chromium`                 | Enables/disables Chromium's own Mach rendezvous service on macOS (needed by headless Chromium and Playwright).                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `--macos-trustd` / `--no-macos-trustd`                     | Enables/disables only macOS `trustd` lookup so TLS clients like `gh` can verify certificates, without `--macos-host-ipc`.                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `--macos-pasteboard` / `--no-macos-pasteboard`             | Enables/disables native macOS clipboard read/write (text and images) through only `com.apple.pasteboard.1` and `com.apple.lsd.mapdb`; default off. Does not enable broad host IPC.                                                                                                                                                                                                                                                                                                                                                                |
+| `--allow-pty` / `--no-allow-pty`                           | Allows opening PTY slave nodes allocated at runtime on macOS, for tools that spawn their own pseudo-terminals (`expect`, terminal multiplexers, `xcodebuild` driving an iOS Simulator). Grants every `/dev/ttys*`, so off by default and dropped under `--lockdown`; still far narrower than the `rw_maps = ["/dev"]` workaround. No effect on Linux (issue #209).                                                                                                                                                                                |
+| `--allow-loopback-listen` / `--no-allow-loopback-listen`   | Allows binding and listening on loopback under filtered egress on macOS, for tools that start a local `127.0.0.1` server, without dropping egress filtering the way `--network` would. Off by default, dropped under `--lockdown`. No effect on Linux (issue #213).                                                                                                                                                                                                                                                                               |
+| `--allow-loopback-connect` / `--no-allow-loopback-connect` | **OPEN, macOS only.** Allows outbound connections to ALL services on the host loopback interface, on every port. Off by default, trusted config/CLI only, and disabled by `--lockdown`. On Linux it is accepted for cross-platform config compatibility but has no effect. Prefer `--forward-port PORT` when one known service is sufficient.                                                                                                                                                                                                     |
+| `--worktree` / `--no-worktree`                             | Enables/disables validated linked-worktree metadata. When enabled, the per-worktree git dir and the shared common dir are writable so the agent can commit; `--lockdown` keeps both read-only.                                                                                                                                                                                                                                                                                                                                                    |
+| `--private-home` / `--no-private-home`                     | Enables/disables the default private home. Disabling it is broad host-home access.                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `--toolchains` / `--no-toolchains`                         | The raw CLI/config default is on; first-run `For developers` also shows it selected (Linux only; issue #148). It persists dependency caches (cargo/npm/go/maven/...) in a jail-owned store and maps toolchain binaries read-only; when network posture is otherwise unset, it also allows filtered egress to package registries. `--no-toolchains` disables both; `--lockdown` disables the grant; no effect on macOS.                                                                                                                            |
+| `--github` / `--no-github`                                 | **OPEN.** Shares gh configuration read-only and the active github.com token from the host. The raw CLI/config baseline is off; first-run `For developers` preselects it visibly and requires final OPEN confirmation. Sandboxed programs can act with the token's complete authority. Prefer repository-scoped `ai-jail forge setup`.                                                                                                                                                                                                             |
+| `--aws` / `--no-aws`                                       | Enables/disables read-only `~/.aws`. Off by default; anything in the sandbox can then act as you on AWS.                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `--kube` / `--no-kube`                                     | Enables/disables read-only `~/.kube`. Off by default; anything in the sandbox can then act as you against your clusters.                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `--gcloud` / `--no-gcloud`                                 | Enables/disables read-only `~/.config/gcloud`. Off by default; anything in the sandbox can then act as you on GCP.                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `--docker-config` / `--no-docker-config`                   | Enables/disables read-only `~/.docker/config.json`. Off by default; anything in the sandbox can then push/pull as you against your registries.                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 When the invoked command itself lives under `$HOME`, its path is exempted
 from the private home, and symlink chains along it are preserved as symlinks
@@ -292,6 +298,8 @@ strictest mode:
   less — the agent gets your real host `$HOME` instead of a fresh tmpfs one.
   Reach for it only when you deliberately want that, and prefer `--map` /
   `--rw-map` or a `[commands.<name>]` table for anything narrower.
+  On macOS, this permits reading and writing the existing
+  `~/Library/Caches` directory outside browser mode and lockdown.
 - **`--lockdown`** — the maximum: read-only project directory, toolchains,
   agent-state, registry egress, and most other capabilities disabled, strict
   Landlock and seccomp. It is the closest ai-jail gets to a hard-security
@@ -301,7 +309,12 @@ strictest mode:
 `--allow-host HOST` (repeatable, or `allow_hosts = [...]` in trusted config)
 enables filtered egress instead: the sandbox keeps no route off the host
 except a built-in CONNECT proxy that dials exactly the listed hosts — an
-entry matches the host itself and its subdomains. On Linux the fence is a
+entry matches the host itself and its subdomains, on ports 443 and 80. Any
+other port has to be named in the entry, and then only that port opens:
+`github.com:22` for SSH, `[2001:db8::1]:8443` for an IPv6 address (the
+brackets keep its colons from being read as a port). An entry ai-jail cannot
+read refuses the launch. The interactive prompt (`--prompt-hosts`) only ever
+opens 443 and 80. On Linux the fence is a
 private network namespace whose only reachable endpoint is an in-sandbox
 bridge; on macOS it is a seatbelt endpoint rule allowing outbound only to
 the proxy's loopback port. It is TCP/CONNECT-only:
@@ -310,15 +323,15 @@ resolver is not fenced). It cannot combine with `--network` or `--browser`,
 Legacy repository `.ai-jail` policy may only shrink the list during migration,
 never grow it.
 
-Private, ULA, and carrier-grade NAT answers stay blocked by default even for
-an allowed hostname. For a self-hosted service, use the narrower trusted grant
-`--allow-private-host gitlab.example.com` (or
-`allow_private_hosts = ["gitlab.example.com"]` in
-`~/.config/ai-jail/config.toml`). It also
-allows the host and its subdomains through filtered egress, but only relaxes
-those private address classes; loopback, link-local, multicast, unspecified,
-and cloud-metadata addresses remain blocked. Repository policy cannot add this
-capability.
+Private, ULA, and carrier-grade NAT addresses are blocked by default, even for
+an allowed hostname. For a self-hosted service, use the trusted
+`--allow-private-host HOST[:PORT]` flag or an `allow_private_hosts` entry in
+`~/.config/ai-jail/config.toml`. It allows the host and its subdomains on ports
+443 and 80 when the port is omitted, or only on the named port. For example,
+`--allow-private-host llm.internal.example:8000` allows port 8000 for that host.
+Loopback, link-local, multicast, unspecified, and cloud-metadata addresses stay
+blocked. Repository policy cannot grant this access. See
+[Connect to a private endpoint](docs/USER_GUIDE.md#connect-to-a-private-endpoint).
 
 On Linux, `--prompt-hosts` (or `prompt_hosts = true` in
 `~/.config/ai-jail/config.toml`)
@@ -541,6 +554,22 @@ each needs a cgroup the user does not own:
 processes of the same user do not count against the sandbox's limit
 (`tests/rlimit_values.rs` checks it).
 
+### Protecting `.git/hooks` and `.git/config`: `--protect-git-metadata`
+
+Inside a normal writable project, `.git/` is writable so the agent can stage
+and commit changes. Pass `--protect-git-metadata` (or set
+`protect_git_metadata = true` in `~/.config/ai-jail/config.toml`, or enable
+`Protect .git hooks & config` in **Additional capabilities**; override for a
+trusted maintenance launch with `--no-protect-git-metadata`) to deny writes to
+`.git/hooks`, `.git/config`, `config.worktree`, `.git/commondir`, linked-worktree
+`.git` pointer files, and `.gitmodules` while keeping objects, refs, and the
+index writable for commits. Untrusted project policy can turn this restriction
+on, never off. On macOS, Seatbelt path regexes cover absent files, worktree
+`.git` files, and `.git` directory renames; on Linux, read-only bind mounts and
+a mountpoint pin on `.git` block in-place edits, file replacement, and renaming
+`.git` in existing repositories (use `--map .git` or `--lockdown` when
+untrusted code must not write anywhere inside `.git`).
+
 ### Dev toolchains
 
 `--toolchains` / `--no-toolchains` (on by default, **Linux only** — macOS
@@ -605,6 +634,9 @@ a posture: `ai-jail --no-network --allow-host github.com claude` composes to
 filtered egress with `github.com` only (`--no-network` disables both the agent
 and registry defaults while a non-empty allow-list keeps egress filtered rather
 than fully offline). `--network` and `--lockdown` keep their existing behavior.
+
+`--no-browser` leaves these automatic defaults in place whenever the
+usual network and lockdown settings allow them.
 
 `--no-toolchains` (or `no_toolchains = true`) disables both the cache maps
 and the registry default together. Repository constraints may disable it but
@@ -703,7 +735,8 @@ config). Each file must be user-owned, a regular file (never a symlink),
 mode 0600 or stricter, and live outside the project directory — any
 violation fails the launch. The format is strict `KEY=VALUE` lines (`#`
 comments and blank lines are skipped; no `export` prefix, no quote
-stripping). Entries apply like `--env`, and `--env` wins on conflicts.
+stripping). File entries override automatic harness API-key forwarding.
+An explicit `--env` entry takes precedence over a file entry.
 Validation and reading use the same opened file descriptor. Directory
 aliases remain supported, but aliases into the project are refused.
 File and directory permissions are never changed.
@@ -766,17 +799,17 @@ flag is CLI-only; no configuration key enables it.
 {"v":1,"ts":"2026-10-10T21:04:05Z","run_id":"9f2c…","host":"api.anthropic.com","port":443,"verdict":"allow","reason":"in-allowlist","bytes_up":5120,"bytes_down":88213,"duration_ms":4031}
 ```
 
-| Field                            | Meaning                                                                                                                                                                                                                                                                                            |
-| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `v`                              | line format version, `1`                                                                                                                                                                                                                                                                           |
-| `ts`                             | RFC 3339 UTC time the connection ended                                                                                                                                                                                                                                                             |
-| `run_id`                         | 32 hex characters, the same for every line of one launch                                                                                                                                                                                                                                           |
-| `host`, `port`                   | the requested target; `null` when no request was parsed                                                                                                                                                                                                                                            |
-| `verdict`                        | `allow`, `deny` (refused by policy) or `error` (the connection failed: a malformed or oversized request, or an upstream or client that could not be reached or written to)                                                                                                                         |
-| `reason`                         | why: `in-allowlist`, `secret-termination`, `prompt-allow`; `not-in-allowlist`, `forbidden-address-range`, `prompt-deny`, `prompt-no-answer`; `connection-cap`, `request-too-large`, `malformed-request`, `method-not-allowed`, `client-read-failed`, `upstream-unreachable`, `client-write-failed` |
-| `bytes_up`, `bytes_down`         | bytes relayed to and from the upstream, counted even when the transfer ends early                                                                                                                                                                                                                  |
-| `duration_ms`                    | from accept to close                                                                                                                                                                                                                                                                               |
-| `upstream_host`, `upstream_port` | only on a `secret-termination` line: the host and port the proxy itself dialed over TLS                                                                                                                                                                                                            |
+| Field                            | Meaning                                                                                                                                                                                                                                                                                                                |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `v`                              | line format version, `1`                                                                                                                                                                                                                                                                                               |
+| `ts`                             | RFC 3339 UTC time the connection ended                                                                                                                                                                                                                                                                                 |
+| `run_id`                         | 32 hex characters, the same for every line of one launch                                                                                                                                                                                                                                                               |
+| `host`, `port`                   | the requested target; `null` when no request was parsed                                                                                                                                                                                                                                                                |
+| `verdict`                        | `allow`, `deny` (refused by policy) or `error` (the connection failed: a malformed or oversized request, or an upstream or client that could not be reached or written to)                                                                                                                                             |
+| `reason`                         | why: `in-allowlist`, `secret-termination`, `prompt-allow`; `not-in-allowlist`, `port-not-allowed`, `forbidden-address-range`, `prompt-deny`, `prompt-no-answer`; `connection-cap`, `request-too-large`, `malformed-request`, `method-not-allowed`, `client-read-failed`, `upstream-unreachable`, `client-write-failed` |
+| `bytes_up`, `bytes_down`         | bytes relayed to and from the upstream, counted even when the transfer ends early                                                                                                                                                                                                                                      |
+| `duration_ms`                    | from accept to close                                                                                                                                                                                                                                                                                                   |
+| `upstream_host`, `upstream_port` | only on a `secret-termination` line: the host and port the proxy itself dialed over TLS                                                                                                                                                                                                                                |
 
 Adding a field keeps `v`; removing, renaming, retyping or re-meaning one
 increments it. No request content is ever logged: no path, query, method,
@@ -916,6 +949,13 @@ Current policy lives outside the repository:
    store is owner-only and hidden from the jail; directory approvals also
    record filesystem identity and are rechecked before launch.
 3. CLI flags have the highest authority for the current invocation.
+
+Dotfile managers such as GNU Stow can symlink the global `config.toml` file.
+The target must be a regular file you own with mode `0600` and a single
+hard link. Keep it outside the launch project and its policy root. The
+store directory and its parent directories must use real paths. See the
+[user guide](docs/USER_GUIDE.md#manage-global-config-with-a-dotfile-manager)
+for target directory permissions and how saved preferences work.
 
 Repository-local `.ai-jail` and `~/.ai-jail` files are legacy migration
 inputs. On the next writable launch, ai-jail verifies the external destination
@@ -1057,7 +1097,8 @@ ai-jail [OPTIONS] [--] [COMMAND [ARGS...]]
 --forward-port PORT             relay host 127.0.0.1:PORT into the sandbox (Linux and macOS, repeatable)
 --allow-loopback-connect        OPEN: reach ALL host loopback services (macOS only; default off)
 --publish-port PORT             expose the sandbox's 127.0.0.1:PORT on the host's 127.0.0.1:PORT (Linux, repeatable)
---allow-private-host HOST       allow one named host to resolve to private/ULA/CGNAT addresses (repeatable)
+--allow-private-host HOST[:PORT]
+                               allow private/ULA/CGNAT egress on ports 443 and 80 or the named port (repeatable)
 --prompt-hosts / --no-prompt-hosts  ask via a desktop notification before refusing an unlisted host (Linux, default off)
 --inherit-env / --no-inherit-env  pass the full parent environment (default: allowlist)
 --update-check / --no-update-check  host-side version check (default off)
@@ -1068,11 +1109,24 @@ ai-jail [OPTIONS] [--] [COMMAND [ARGS...]]
 --docker / --no-docker          Docker/Podman daemon socket (daemon-owner authority; off by default)
 --systemd-user / --no-systemd-user  host user manager access (off by default)
 --ssh / --no-ssh                OPEN: full ~/.ssh and ambient-agent sharing (off by default)
---claude-dir PATH               explicit Claude state directory
+--claude-dir PATH               explicit Claude state directory (sets CLAUDE_CONFIG_DIR;
+                                per Claude Code's 2.1.347 changelog it then skips
+                                ~/.claude/CLAUDE.md and ~/.claude/rules, see below)
 --browser[=hard|soft]           isolated browser profile (needs --network --display)
 --dry-run                       print the backend invocation
 --init                          write configuration and exit
 ```
+
+`--claude-dir` / `claude_dir` sets `CLAUDE_CONFIG_DIR`. Per Claude Code's
+2.1.347 changelog, Claude Code then no longer loads `~/.claude/CLAUDE.md` or
+`~/.claude/rules`. Workaround: add `@~/.claude/CLAUDE.md` to
+`<PATH>/CLAUDE.md` (or symlink it to that file) and link `<PATH>/rules` to
+`~/.claude/rules`. `~/.claude` may not be visible inside the jail (for
+example under private home without agent state); map only what the import
+needs, `--map ~/.claude/CLAUDE.md --map ~/.claude/rules`, never the whole
+`~/.claude`, which holds the host's credentials. When launching Claude with
+`--claude-dir`, ai-jail warns on stderr if the host has `~/.claude/CLAUDE.md`
+and `<PATH>/CLAUDE.md` neither links nor imports it (a line-based heuristic).
 
 Linked worktrees are opt-in. When requested, ai-jail validates gitfile and
 common-directory metadata and mounts the common metadata read-only. Kimi and
@@ -1080,10 +1134,11 @@ other agent state stays command-specific under private home.
 
 ## mise integration
 
-If [mise](https://mise.jdx.dev/) is on `$PATH`, the sandbox runs
-`mise trust -q`, `mise activate bash`, and `mise env` before your command, so
-agents get the project's language versions. Disable with `--no-mise` or
-`no_mise = true`. It is skipped automatically in `--lockdown` and browser
+If [mise](https://mise.jdx.dev/) is in an absolute `$PATH` entry, the sandbox
+scopes trust to the session via `MISE_TRUSTED_CONFIG_PATHS` (without modifying
+host `trusted-configs`) and runs `mise activate bash` and `mise env` before your
+command, so agents get the project's language versions. Disable with `--no-mise`
+or `no_mise = true`. It is skipped automatically in `--lockdown` and browser
 profile modes.
 
 Activation is best-effort: if mise cannot run, or has neither its config nor

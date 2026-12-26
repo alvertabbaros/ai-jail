@@ -147,6 +147,12 @@ values. `Directory access` lists extra directories as `READ-ONLY` or
 `READ/WRITE`. Selected-key SSH lists keys, destinations, and lifetime.
 `Additional capabilities` lists each enabled item as `ALLOWED` or `OPEN`. You
 open those editors only when you want to add, remove, or change an entry.
+
+On WSL2, the GPU devices capability (or `--gpu`) exposes `/dev/dxg` when
+present. Your WSL2 GPU driver and userspace libraries must already work in
+the distribution. Use `--no-gpu` or set `no_gpu = true` to disable
+passthrough. `--lockdown` disables it too.
+
 Every configurable detail also includes `Use when`, with a concrete example of
 why the authority may be needed. For example, Wayland display access is useful
 when GUI applications must open so the harness can run, instrument, or debug
@@ -164,7 +170,13 @@ file (advanced)` for users who intentionally want to edit TOML directly;
 
 The broad compatibility choices remain clearly OPEN:
 
-- Full host SSH shares `~/.ssh` and the ambient agent.
+- Full host SSH shares `~/.ssh` and the ambient agent. On macOS, the agent
+  grant uses the resolved Unix socket from `SSH_AUTH_SOCK` even with filtered
+  or offline networking, and permits `com.apple.system.opendirectoryd.libinfo`
+  so OpenSSH tools can resolve the current user (which also lets jailed
+  processes read local and directory user and group records). Explicit path
+  restrictions can suppress the socket grant, and lockdown or browser mode
+  disables both.
 - Full host GitHub access shares the active host `gh` token.
 - Host container-engine access controls the selected Docker or Podman daemon.
   It can mount host paths and is effectively the daemon owner's full authority.
@@ -174,6 +186,11 @@ The broad compatibility choices remain clearly OPEN:
   reachable. `Fully closed` blocks every destination.
 - On macOS, all-host-loopback access reaches every service and port on host
   loopback. Prefer `--forward-port PORT` when the port is known.
+
+For repository-scoped GitHub App access, `ai-jail forge setup` offers separate
+read-only permissions for check results and for workflow runs, logs, and
+artifacts. Both choices default to No. The effective-access review lists the
+saved scopes. See the [forge setup guide](FORGE_AUTH.md#github-app-one-time-account-setup).
 
 Opening a detail page never enables a capability. Disabling an existing choice
 updates the checkbox immediately. `Esc` returns one level; `q` cancels setup
@@ -216,6 +233,42 @@ choice uses the same dialog everywhere:
 
 The list then changes from green `✓ CLOSED` to red `! OPEN`. Color reinforces
 the meaning; the symbol and text remain authoritative in monochrome terminals.
+
+## One-run network override
+
+`ai-jail --network claude` requests unrestricted network for one run.
+Project restrictions still apply, and the saved profile stays unchanged.
+When the CLI, global config, or a named profile enables unrestricted network,
+ai-jail skips the saved model API hosts for the current harness. Explicit
+hosts from the CLI or global config still conflict, even if they match a
+model API hostname. Unrestricted network also conflicts with saved custom
+hosts, private-host grants, proxy-only secrets, and forwarded or published
+ports. Use `--no-network` to close unrestricted access while keeping any
+filtered hosts allowed by the project policy.
+
+## Connect to a private endpoint
+
+For a self-hosted service on a custom port, include that port in the
+private-host grant. You can pass it for one run:
+
+```bash
+ai-jail --allow-private-host llm.internal.example:8000 opencode
+```
+
+To use the same grant for future OpenCode runs, add the entry under
+`[commands.opencode]` in your trusted global `config.toml`. If the key already
+exists, append the host and port to its list.
+
+```toml
+[commands.opencode]
+allow_private_hosts = ["llm.internal.example:8000"]
+```
+
+A hostname without a port allows ports 443 and 80. Naming a port allows
+only that port for the entry, including for private addresses.
+`--prompt-hosts` cannot override a missing port. If you get a 403 on Linux,
+use `--egress-log PATH` and look for `port-not-allowed` to confirm that the
+host matched and the requested port was outside the grant.
 
 ## Directory browser
 
@@ -280,6 +333,10 @@ launch.
 The environment editor is a searchable multi-select list of names. Values are
 never loaded for rendering, displayed, logged, or written to the project
 profile.
+
+The launch review marks a host-supplied token such as `GH_TOKEN` as OPEN.
+A token injected by `ai-jail forge` is shown as repository-bound only when
+ai-jail verifies its repository scope. The review hides both token values.
 
 ```text
 Environment variables
@@ -458,6 +515,18 @@ draft away. `Save changes` persists the profile directly and does not launch a
 jail. While editing a nested picker, `Esc` first closes input or returns to the
 access overview; it does not mistake ordinary navigation for an exit request.
 
+## Suspending an interactive command
+
+When the command stops itself and ai-jail leads a foreground shell job, the
+PTY proxy returns the terminal to the shell. Run `fg` to resume the command.
+A background resume waits for the shell to return the terminal.
+
+If a waiting wrapper leads the shell job, ai-jail resumes the command so it
+can keep taking input. To use `fg` through a wrapper, have it launch ai-jail
+with `exec`. The proxy can see a stop only from its direct child. On Linux,
+that child is Bubblewrap, so an application stop inside Bubblewrap may not
+reach the proxy. Redirected stdin keeps its pipe or file.
+
 ## Plain-terminal and noninteractive behavior
 
 `TERM=dumb` uses a sequential text fallback instead of the alternate-screen
@@ -473,6 +542,43 @@ and saves no profile. Noninteractive `ai-jail configure HARNESS` exits without
 changing configuration. Automation should pass every intended grant and
 restriction explicitly on each launch. Pending required wrapper requests fail
 with their distinct noninteractive exit code instead of becoming authority.
+
+## Running inside another macOS sandbox
+
+Seatbelt cannot be nested. If ai-jail starts inside a process that is already
+sandboxed (another ai-jail, or an agent's own sandbox), it exits with code 5
+(`backend_unavailable`) and "already running inside a macOS sandbox" instead of
+letting `sandbox-exec` fail with `sandbox_apply: Operation not permitted`. Run
+ai-jail from an unsandboxed shell, or disable the outer sandbox. `--dry-run`
+only warns and still prints the profile. Linux is unaffected.
+
+## Starting directory
+
+Start ai-jail from a project directory. Launching from `/`, `$HOME` (or an
+ancestor of `$HOME`), or a system root such as `/proc`, `/dev`, `/tmp`, `/run`,
+`/sys`, `/etc`, `/usr`, or `/var` is refused so the recursive project mount
+cannot shadow the sandbox's isolated pseudo-filesystems, private `/tmp`, or
+home-directory protections. Subdirectories inside `$HOME` or `/tmp` (for example
+`~/Projects/app` or `/tmp/scratch-repo`) work normally.
+
+## Protecting Git hooks and config
+
+By default the writable project directory includes `.git/`, so an agent could
+edit `.git/hooks/`, `.git/config`, or `.gitmodules`. Enable `Protect .git hooks
+& config` in **Additional capabilities**, pass `--protect-git-metadata`, or set
+`protect_git_metadata = true` in `~/.config/ai-jail/config.toml` (or in project
+constraints) to deny writes to `.git/hooks`, `.git/config`, `config.worktree`,
+`.git/commondir`, linked-worktree `.git` pointer files, and `.gitmodules` (plus
+linked-worktree metadata under `--worktree`) while keeping `.git/objects`,
+`.git/refs`, `HEAD`, and `index` writable for normal commits. Pass
+`--no-protect-git-metadata` on the CLI (or `protect_git_metadata = false` in
+trusted config) to turn it off for a trusted maintenance session; untrusted
+project policy can enable the restriction, never disable a global
+`protect_git_metadata = true`. On macOS, Seatbelt regex rules also cover absent
+paths, worktree `.git` files, and `.git` renames; on Linux, read-only bind
+mounts and a mountpoint pin on `.git` block in-place edits, file replacement,
+and renaming `.git` in existing repositories (use `--map .git` / `--ro-map .git`
+or `--lockdown` when untrusted code must not write anywhere inside `.git`).
 
 ## Linked worktrees
 
@@ -668,11 +774,33 @@ github = true
   already gives, one the restricted first-run defaults replace, and one
   `--lockdown` drops are not the profile's widening and print nothing.
 
-The final `Complete effective access` review names the selected profile as
-`Named profile: profile=NAME (a trusted global layer)`; text `status`
-prints `Named profile: profile=NAME`. The README section
+The onboarding header notes `Profile  NAME` when `--profile NAME` is active for
+the launch, while the checklist continues to edit only per-project grants (so
+unreviewed Additional capabilities do not override the profile's grants or copy
+them into the saved project file). The final `Complete effective access` review
+names the selected profile as `Named profile: profile=NAME (a trusted global
+layer)`; text `status` prints `Named profile: profile=NAME`. The README section
 [Named profiles](../README.md#named-profiles---profile-name) lists the merge
 order and the trust rules in full.
+
+## Manage global config with a dotfile manager
+
+1. Keep your global `config.toml` in a dotfiles directory outside the
+   projects where you run ai-jail. It must be a regular file you own with
+   mode `0600` and a single hard link.
+2. Link `~/.config/ai-jail/config.toml` directly to that file, for example
+   with GNU Stow. Keep `~/.config/ai-jail` as a real directory with mode `0700`.
+   Each parent of the linked target must be owned by you or root. In a
+   user namespace, the filesystem root's owner also qualifies. A group-
+   or world-writable parent needs the sticky bit.
+3. Run `ai-jail status` from one of your projects. If ai-jail rejects the
+   link, check the path and permission in the error. To run ai-jail from
+   the dotfiles repository itself, keep its linked global config outside
+   that repository.
+
+When ai-jail saves a global preference, it updates the linked file and
+leaves the link in place. A read-only map of the parent directory at its
+original path can still be used, with the global config file masked.
 
 ## Migration and reapproval
 
@@ -687,6 +815,25 @@ When ai-jail finishes, its migration notices name the external destination and
 list requests that need reapproval. If the source was tracked, its deletion
 appears in `git status`; ai-jail does not edit the Git index. Restoring the
 repository file does not override an existing external project profile.
+
+## Custom Claude config directory
+
+`--claude-dir PATH` (or `claude_dir`) sets `CLAUDE_CONFIG_DIR`. It is an
+advanced CLI/config-only option; the final effective-access review lists it
+as `claude-dir PATH`. Per Claude Code's 2.1.347 changelog, Claude Code then no
+longer loads `~/.claude/CLAUDE.md` or `~/.claude/rules`. Add
+`@~/.claude/CLAUDE.md` to `PATH/CLAUDE.md` (or symlink it to that file) and
+link `PATH/rules` to `~/.claude/rules`. `~/.claude` may not be visible inside
+the jail (for example under private home without agent state); map only what
+the import needs, `--map ~/.claude/CLAUDE.md --map ~/.claude/rules`, never the
+whole `~/.claude`, which holds the host's credentials. When launching Claude,
+ai-jail warns on stderr if the host has `~/.claude/CLAUDE.md` and
+`PATH/CLAUDE.md` neither links nor imports it. The check is a line-based
+heuristic.
+
+A `--claude-dir` that names the host's own Claude config directory shares the
+host's login like agent state does: signing out inside the jail signs the
+host out too.
 
 ## Documentation drift controls
 

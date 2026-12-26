@@ -41,6 +41,10 @@ OPTIONS:
     --private-home / --no-private-home
                                    Disable/enable automatic host home dotdir passthrough
     --lockdown / --no-lockdown     Enable/disable strict read-only lockdown mode
+    --protect-git-metadata / --no-protect-git-metadata
+                                   Deny writes to .git/hooks, .git/config, and .gitmodules
+                                   inside the writable project while keeping commits working
+                                   (default: off)
     --landlock / --no-landlock     Enable/disable Landlock LSM (Linux 5.13+, default: on)
     --seccomp / --no-seccomp       Enable/disable seccomp syscall filter (Linux, default: on)
     --rlimits / --no-rlimits       Enable/disable resource limits (default: on)
@@ -184,18 +188,22 @@ OPTIONS:
     --allow-tcp-port <PORT>        Deprecated and rejected at launch (UDP cannot be
                                    isolated); use --allow-host for filtered egress
                                    instead (still parsed for back-compat)
-    --allow-host <HOST>            Allow CONNECT egress to HOST and its subdomains via the
-                                   built-in filtered proxy (repeatable; implies filtered
-                                   network mode; cannot combine with --network)
+    --allow-host <HOST[:PORT]>     Allow CONNECT egress to HOST and its subdomains via the
+                                   built-in filtered proxy, on ports 443 and 80, or on PORT
+                                   alone when named (github.com:22, [::1]:8443; repeatable;
+                                   implies filtered network mode; cannot combine with --network)
     --prompt-hosts / --no-prompt-hosts
                                    In filtered egress mode, ask through a desktop
-                                   notification (notify-send) before refusing a host
-                                   outside the allowlist; Allow/Deny holds for the
-                                   session, no answer refuses only that connection
-                                   (Linux only; default: off; off under --lockdown)
-    --allow-private-host <HOST>    Like --allow-host, and also permit HOST and its subdomains
-                                   to resolve to private/CGNAT addresses (repeatable; trusted
-                                   config/CLI only; loopback, link-local, and metadata stay denied)
+                                   notification (notify-send) about unlisted hosts on
+                                   ports 443 and 80. Allow/Deny holds for the session.
+                                   No answer refuses only that connection.
+                                   (Linux only, default off, off under --lockdown)
+    --allow-private-host <HOST[:PORT]>
+                                   Like --allow-host, with private, ULA, or CGNAT
+                                   addresses also allowed on the granted ports.
+                                   Omit PORT for 443 and 80. Name PORT to allow only it.
+                                   (repeatable, trusted config/CLI only)
+                                   Loopback, link-local, and metadata stay blocked.
     --forward-port <PORT>          Expose the host's 127.0.0.1:PORT on the sandbox's own
                                    loopback (repeatable; cannot combine with --network;
                                    the service behind PORT is reachable in full)
@@ -203,6 +211,10 @@ OPTIONS:
                                    127.0.0.1:PORT (Linux; repeatable; cannot combine with
                                    --network; every host process on loopback can reach it)
     --claude-dir <PATH>            Use PATH as Claude config dir (sets CLAUDE_CONFIG_DIR)
+                                   Per Claude Code's 2.1.347 changelog it then skips
+                                   ~/.claude/CLAUDE.md and ~/.claude/rules: add
+                                   `@~/.claude/CLAUDE.md` to <PATH>/CLAUDE.md and link
+                                   <PATH>/rules (~/.claude may be hidden in the jail)
     --clean                        Ignore saved and legacy project policy, start fresh
     --dry-run                      Print the sandbox command without executing
     --init                         Create/update external per-project config and exit
@@ -225,6 +237,7 @@ pub struct CliArgs {
     pub deny_path_exceptions: Vec<PathBuf>,
     pub private_home: Option<bool>,
     pub lockdown: Option<bool>,
+    pub protect_git_metadata: Option<bool>,
     pub landlock: Option<bool>,
     pub seccomp: Option<bool>,
     pub rlimits: Option<bool>,
@@ -471,6 +484,9 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
             Long(s @ ("lockdown" | "no-lockdown")) => {
                 args.lockdown = Some(s == "lockdown");
             }
+            Long(s @ ("protect-git-metadata" | "no-protect-git-metadata")) => {
+                args.protect_git_metadata = Some(s == "protect-git-metadata");
+            }
             Long(s @ ("private-home" | "no-private-home")) => {
                 args.private_home = Some(s == "private-home");
             }
@@ -526,6 +542,8 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
                 if host.is_empty() {
                     return Err("--allow-host requires a non-empty host".into());
                 }
+                crate::proxy::split_allow_entry(&host)
+                    .map_err(|e| format!("--allow-host: {e}"))?;
                 args.allow_hosts.push(host.into_owned());
             }
             Long("allow-private-host") => {
@@ -536,6 +554,8 @@ pub fn parse_from(mut parser: lexopt::Parser) -> Result<CliArgs, String> {
                         "--allow-private-host requires a non-empty host".into(),
                     );
                 }
+                crate::proxy::split_allow_entry(&host)
+                    .map_err(|e| format!("--allow-private-host: {e}"))?;
                 args.allow_private_hosts.push(host.into_owned());
             }
             Long("forward-port") => {
@@ -1172,6 +1192,8 @@ const SANDBOX_LONG_FLAGS: &[&str] = &[
     "--no-private-home",
     "--lockdown",
     "--no-lockdown",
+    "--protect-git-metadata",
+    "--no-protect-git-metadata",
     "--no-display",
     "--display",
     "--audio",
@@ -1359,6 +1381,8 @@ const INTERFACE_UNDOCUMENTED_BASELINE: &[&str] = &[
     "--no-private-home",
     "--lockdown",
     "--no-lockdown",
+    "--protect-git-metadata",
+    "--no-protect-git-metadata",
     "--no-display",
     "--display",
     "--audio",
@@ -1588,6 +1612,7 @@ mod tests {
         let toggles = [
             "private-home",
             "lockdown",
+            "protect-git-metadata",
             "display",
             "audio",
             "github",
@@ -1812,6 +1837,16 @@ mod tests {
     fn parse_no_lockdown() {
         let args = parse_test(&["--no-lockdown", "bash"]).unwrap();
         assert_eq!(args.lockdown, Some(false));
+    }
+
+    #[test]
+    fn parse_protect_git_metadata_flag_pair() {
+        let args = parse_test(&["--protect-git-metadata", "bash"]).unwrap();
+        assert_eq!(args.protect_git_metadata, Some(true));
+        let args = parse_test(&["--no-protect-git-metadata", "bash"]).unwrap();
+        assert_eq!(args.protect_git_metadata, Some(false));
+        let err = parse_test(&["bash", "--protect-git-metadata"]).unwrap_err();
+        assert!(err.contains("--protect-git-metadata"), "{err}");
     }
 
     #[test]
@@ -2883,7 +2918,7 @@ mod tests {
         let args = parse_test(&[
             "--allow-private-host",
             "gitlab.example.com",
-            "--allow-private-host=registry.example.com",
+            "--allow-private-host=registry.example.com:8443",
             "bash",
         ])
         .unwrap();
@@ -2891,7 +2926,7 @@ mod tests {
             args.allow_private_hosts,
             vec![
                 "gitlab.example.com".to_string(),
-                "registry.example.com".to_string()
+                "registry.example.com:8443".to_string()
             ]
         );
         assert!(parse_test(&["--allow-private-host"]).is_err());
@@ -3669,7 +3704,7 @@ mod interface_profile_tests {
     /// `Config` fields already missing from the guide at f0dc67e.
     const UNDOCUMENTED_FIELDS_AT_F0DC67E: &str = r"
     rw_maps overlay_maps hide_dotdirs mask deny_paths mask_exceptions
-    deny_path_exceptions no_gpu no_docker tailscale no_display audio
+    deny_path_exceptions no_docker tailscale no_display audio
     aws kube gcloud docker_config kvm prompt_hosts macos_host_ipc
     macos_chromium macos_trustd macos_pasteboard allow_pty
     allow_loopback_listen terminal_appearance
@@ -3677,8 +3712,8 @@ mod interface_profile_tests {
     no_worktree no_mise no_toolchains no_save_config no_hide_config
     pictures browser_profile private_home no_landlock no_status_bar
     status_bar_style resize_redraw_key no_seccomp no_rlimits
-    systemd_user allow_tcp_ports allow_hosts allow_private_hosts
-    forward_ports publish_ports claude_dir inherit_env env_pass
+    systemd_user allow_tcp_ports allow_hosts
+    forward_ports publish_ports inherit_env env_pass
     env_from_file secret_hosts trust_project_config update_check
     audit_log
 ";
@@ -3689,19 +3724,19 @@ mod interface_profile_tests {
     --no-private-home --no-lockdown --no-display --display
     --audio --no-audio --no-github --aws --no-aws --kube --no-kube
     --gcloud --no-gcloud --docker-config --no-docker-config --kvm
-    --no-kvm --prompt-hosts --no-prompt-hosts --network --no-network
+    --no-kvm --no-prompt-hosts
     --macos-host-ipc --no-macos-host-ipc --macos-chromium
     --no-macos-chromium --macos-trustd --no-macos-trustd
     --macos-pasteboard --no-macos-pasteboard --allow-pty
     --no-allow-pty --allow-loopback-listen --no-allow-loopback-listen
-    --allow-loopback-connect --no-allow-loopback-connect --no-gpu
-    --gpu --no-docker --docker --tailscale --no-tailscale --landlock
+    --allow-loopback-connect --no-allow-loopback-connect
+    --no-docker --docker --tailscale --no-tailscale --landlock
     --no-landlock --seccomp --no-seccomp --rlimits --no-rlimits --ssh
     --no-ssh --pictures --no-pictures --clean
-    --rw-map --ro-map --overlay-map --map --mask --deny-path
+    --rw-map --overlay-map --mask --deny-path
     --mask-except --deny-path-except --hide-dotdir --allow-tcp-port
-    --allow-private-host --systemd-user --no-systemd-user
-    --worktree --no-worktree --browser --no-browser --claude-dir --x11
+    --systemd-user --no-systemd-user
+    --no-worktree --browser --no-browser --x11
     --no-x11 --host-shm --no-host-shm --terminal-passthrough
     --no-terminal-passthrough --agent-state --no-agent-state
     --publish-port --inherit-env --no-inherit-env --update-check
@@ -3818,6 +3853,24 @@ mod interface_profile_tests {
             );
             assert!(!documented(name, GUIDE), "{name} is documented now");
         }
+    }
+
+    #[test]
+    fn user_guide_documents_wsl_gpu_device_access() {
+        let guide = GUIDE
+            .split_once("## Capability review")
+            .unwrap()
+            .1
+            .split("\n## ")
+            .next()
+            .unwrap();
+        for name in ["/dev/dxg", "--gpu", "--no-gpu", "no_gpu", "--lockdown"] {
+            assert!(
+                documented(name, guide),
+                "{name} missing from capability review"
+            );
+        }
+        assert!(TUI_DESIGN.contains("/dev/dxg"));
     }
 
     #[test]

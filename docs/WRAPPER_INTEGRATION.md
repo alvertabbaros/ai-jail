@@ -27,9 +27,25 @@ $ ai-jail capabilities --json
     "required_grant": 3,
     "blocked": 4,
     "backend_unavailable": 5
-  }
+  },
+  "harnesses": [
+    { "name": "claude", "aliases": ["claude-code"] },
+    { "name": "antigravity", "aliases": ["agy", "antigravity-cli"] }
+  ],
+  "harness_name_prefixes": ["kimi"]
 }
 ```
+
+`harnesses` and `harness_name_prefixes` were added without a schema bump;
+clients must treat their absence on older installations as unknown (the list
+above is abridged). Each entry is a name `--harness` accepts and resolves: the
+canonical `name` plus the `aliases` that normalize to it. Known API agents
+without aliases appear with an empty `aliases` list. Open-ended names matching
+a `harness_name_prefixes` entry (`kimi`, e.g. `kimi-code`) are accepted
+verbatim as their own name; they are recognized API agents, not managed
+harnesses with canonical aliases, so they are not listed individually. The
+inventory reports recognition only and needs no project policy or onboarding;
+readiness and grants come from `status --json`.
 
 ## Security invariants
 
@@ -119,12 +135,12 @@ turning a checked-in file into trusted host input.
 }
 ```
 
-Host requests may include a port. Approval records that exact port, while the
-current filtered proxy authorizes the named host on any requested TCP port;
-the final access review states that consequence. A `map` value must be an
-absolute path and still passes the normal credential-root and inode-identity
-checks. Environment and secret values are never placed in the manifest or
-saved profile.
+Host requests may include a port. When a port is named, the filtered proxy
+authorizes that host on that TCP port alone; without a port, it authorizes TCP
+ports 443 and 80; the final access review states that scope. A `map` value must
+be an absolute path and still passes the normal credential-root and
+inode-identity checks. Environment and secret values are never placed in the
+manifest or saved profile.
 
 `--request KIND=VALUE` is a repeatable convenience for simple requests. It is
 identified as requester `command-line`; structured requests should use a

@@ -206,6 +206,33 @@ pub struct LaunchCommand {
     pub args: Vec<String>,
 }
 
+pub(crate) fn canonicalize_existing_prefix(p: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(p) {
+        return canonical;
+    }
+    // Resolve the deepest existing ancestor and re-attach the absent tail
+    // so rules naming not-yet-created paths under symlinked parents (such
+    // as /tmp -> /private/tmp on macOS) match kernel-resolved paths. If
+    // the absent tail contains `..`, `Path::file_name()` yields `None` and
+    // we fall back without unsoundly collapsing `..`.
+    let mut tail = Vec::new();
+    let mut cur = p;
+    while let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        tail.push(name);
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
+}
+
 const BROWSER_COMMANDS: &[&str] = &[
     "chromium",
     "chromium-browser",
@@ -481,6 +508,11 @@ pub(crate) fn effective_mask_patterns(
     {
         masks.push(store);
     }
+    if let Some(target) = &config.linked_global_policy
+        && !masks.contains(target)
+    {
+        masks.push(target.clone());
+    }
     masks
 }
 
@@ -559,7 +591,10 @@ pub(crate) fn browser_profile_guard(config: &Config) -> BrowserProfileGuard {
 }
 
 /// Build the list of dotdir names exempted from the deny list by
-/// explicit user flags (e.g. --ssh exempts ".ssh").
+/// explicit full-directory user opt-ins (e.g. --ssh exempts ".ssh").
+/// Narrow file-only grants such as --docker-config (~/.docker/config.json)
+/// must NOT exempt the parent dotdir here or --no-private-home would
+/// mount the entire ~/.docker directory (TLS keys, contexts, etc.).
 pub fn dotdir_exemptions(config: &Config) -> Vec<&'static str> {
     let mut exempt = Vec::new();
     if config.ssh_enabled() {
@@ -974,6 +1009,17 @@ fn docker_host_socket_path(value: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+#[cfg(target_os = "linux")]
+const WSL_GPU_DEVICE: &str = "/dev/dxg";
+
+#[cfg(target_os = "linux")]
+fn is_wsl_gpu_device(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_char_device())
+}
+
 /// Unlike [`path_exists`], this rejects a symlink whose target cannot
 /// be stat'd. bwrap resolves the link itself and aborts the entire
 /// launch with `Can't find source path ...: Permission denied`, so an
@@ -1227,18 +1273,24 @@ pub(crate) fn quote_shell_arg(arg: &str) -> String {
 }
 
 fn mise_bin() -> Option<PathBuf> {
-    std::env::var("PATH").ok().and_then(|paths| {
-        paths.split(':').find_map(|dir| {
-            let p = PathBuf::from(dir).join("mise");
-            if p.is_file() { Some(p) } else { None }
-        })
+    mise_bin_from(std::env::var_os("PATH").as_deref())
+}
+
+fn mise_bin_from(path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let paths = path_env?;
+    std::env::split_paths(paths).find_map(|dir| {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return None;
+        }
+        let p = dir.join("mise");
+        if p.is_file() { Some(p) } else { None }
     })
 }
 
 /// Read-only host paths that mise's own in-sandbox activation needs.
 ///
 /// mise is a developer-tool manager that ai-jail enables by default (and
-/// activates via `mise trust`/`activate`/`env` before the command). But the
+/// activates via `MISE_TRUSTED_CONFIG_PATHS`/`activate`/`env` before the command). But the
 /// default private home mounts only dotdirs, so mise's data dir
 /// (`~/.local/share/mise`, which holds every installed tool's binary), its
 /// config dir, and the `mise` binary under `~/.local/bin` were never visible
@@ -1626,7 +1678,10 @@ fn mise_wrapper_command(
         "if [ -x \"$MISE\" ] && { ",
         "[ -d \"${MISE_DATA_DIR:-$HOME/.local/share/mise}\" ] || ",
         "[ -d \"${MISE_CONFIG_DIR:-$HOME/.config/mise}\" ]; }; then ",
-        "\"$MISE\" trust -q && eval \"$(\"$MISE\" activate bash)\" && ",
+        "case \"$PWD\" in *:*) ;; *) ",
+        "export MISE_TRUSTED_CONFIG_PATHS=\"${MISE_TRUSTED_CONFIG_PATHS:+$MISE_TRUSTED_CONFIG_PATHS:}$PWD\" ;; ",
+        "esac; ",
+        "eval \"$(\"$MISE\" activate bash)\" && ",
         "eval \"$(\"$MISE\" env)\"; ",
         "fi; ",
     );
@@ -1828,6 +1883,16 @@ pub fn check() -> Result<(), String> {
     {
         seatbelt::check()
     }
+}
+
+/// macOS only: refuse to nest Seatbelt (no-op on Linux).
+pub fn check_not_nested(dry_run: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if let Some(warning) = seatbelt::check_not_nested(dry_run)? {
+        output::warn(warning);
+    }
+    let _ = dry_run;
+    Ok(())
 }
 
 pub fn prepare() -> Result<SandboxGuard, String> {
@@ -3120,6 +3185,124 @@ mod tests {
         assert!(script.contains("MISE_DATA_DIR"));
         assert!(script.contains("MISE_CONFIG_DIR"));
         assert!(script.contains("[ -x \"$MISE\" ]"));
+        assert!(
+            !script.contains("trust"),
+            "wrapper must scope trust via MISE_TRUSTED_CONFIG_PATHS instead of mutating host trusted-configs: {script}"
+        );
+        assert!(script.contains("MISE_TRUSTED_CONFIG_PATHS"));
+    }
+
+    #[test]
+    fn regression_mise_bin_skips_empty_and_relative_path_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-mise-bin-rel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let rel_bin = root.join("bin");
+        let abs_bin = root.join("abs-bin");
+        std::fs::create_dir_all(&rel_bin).unwrap();
+        std::fs::create_dir_all(&abs_bin).unwrap();
+        for dir in [&root, &rel_bin, &abs_bin] {
+            let bin = dir.join("mise");
+            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(
+                &bin,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(mise_bin_from(Some(OsStr::new(":.:./bin:bin"))), None);
+        let mixed = format!(":.:./bin:{}", abs_bin.display());
+        assert_eq!(
+            mise_bin_from(Some(OsStr::new(&mixed))),
+            Some(abs_bin.join("mise"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn regression_mise_wrapper_scopes_trust_via_env_without_calling_mise_trust()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = ENV_LOCK.lock().unwrap();
+        let bash = std::env::split_paths(
+            &std::env::var_os("PATH").expect("test PATH must be set"),
+        )
+        .map(|dir| dir.join("bash"))
+        .find(|path| path.is_file())
+        .expect("bash must exist");
+
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-mise-trust-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let data_dir = root.join("mise-data");
+        let state_dir = root.join("mise-state");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let calls_log = root.join("calls.log");
+        let spy_mise = root.join("mise");
+        std::fs::write(
+            &spy_mise,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$*\" \"$MISE_TRUSTED_CONFIG_PATHS\" >> '{}'\n\
+                 if [ \"$1\" = trust ]; then mkdir -p \"$MISE_STATE_DIR/trusted-configs\"; exit 99; fi\n\
+                 if [ \"$1\" = env ]; then printf 'export SPY_MISE_ACTIVE=1\\n'; fi\n",
+                calls_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &spy_mise,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let mut wrapped = mise_wrapper_command(
+            &spy_mise,
+            LaunchCommand {
+                program: bash.display().to_string(),
+                args: vec![
+                    "-c".into(),
+                    "printf '%s|%s' \"$SPY_MISE_ACTIVE\" \"$MISE_TRUSTED_CONFIG_PATHS\""
+                        .into(),
+                ],
+            },
+            false,
+        );
+        wrapped.program = bash.display().to_string();
+
+        let output = std::process::Command::new(&wrapped.program)
+            .args(["--noprofile", "--norc"])
+            .args(&wrapped.args)
+            .current_dir(&project)
+            .env("MISE_DATA_DIR", &data_dir)
+            .env("MISE_STATE_DIR", &state_dir)
+            .env("MISE_TRUSTED_CONFIG_PATHS", "/prior/trusted")
+            .output()
+            .expect("run mise wrapper");
+
+        assert!(output.status.success());
+        let canonical_project = project.canonicalize().unwrap();
+        let expected_trust =
+            format!("/prior/trusted:{}", canonical_project.display());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("1|{expected_trust}")
+        );
+
+        let calls = std::fs::read_to_string(&calls_log).unwrap();
+        assert!(!calls.contains("trust|"), "unexpected mise trust: {calls}");
+        assert!(calls.contains(&format!("activate bash|{expected_trust}")));
+        assert!(calls.contains(&format!("env|{expected_trust}")));
+        assert!(!state_dir.join("trusted-configs").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3224,6 +3407,31 @@ mod tests {
         assert!(!is_dotdir_denied(".ssh", &[], &[".ssh"]));
         // Other denied dirs unaffected
         assert!(is_dotdir_denied(".gnupg", &[], &[".ssh"]));
+    }
+
+    #[test]
+    fn docker_config_opt_in_keeps_docker_dotdir_denied() {
+        let defaults = Config::default();
+        assert!(is_dotdir_denied(
+            ".docker",
+            &[],
+            &dotdir_exemptions(&defaults)
+        ));
+
+        let enabled = Config {
+            docker_config: Some(true),
+            ..Config::default()
+        };
+        assert!(
+            is_dotdir_denied(".docker", &[], &dotdir_exemptions(&enabled)),
+            "--docker-config grants only ~/.docker/config.json and must not \
+             expose the whole ~/.docker directory under --no-private-home"
+        );
+        assert!(is_dotdir_denied(
+            ".gnupg",
+            &[],
+            &dotdir_exemptions(&enabled)
+        ));
     }
 
     #[test]
@@ -4000,6 +4208,46 @@ mod tests {
         )));
         assert!(!command_is_mise_wrapper(&config("sh")));
         assert!(!command_is_mise_wrapper(&Config::default()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonicalize_existing_prefix_resolves_symlinked_ancestors_for_absent_tails()
+     {
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-canon-prefix-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real");
+        let link = root.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canonical_real = std::fs::canonicalize(&real).unwrap();
+
+        // Single absent leaf under symlinked parent.
+        assert_eq!(
+            canonicalize_existing_prefix(&link.join("blocked")),
+            canonical_real.join("blocked")
+        );
+        // Multi-segment absent tail (including interior `.`).
+        assert_eq!(
+            canonicalize_existing_prefix(&link.join("a/./b/c")),
+            canonical_real.join("a/b/c")
+        );
+        // `..` after an existing symlink resolves through the symlink target.
+        assert_eq!(
+            canonicalize_existing_prefix(&link.join("../sibling")),
+            canonical_real.parent().unwrap().join("sibling")
+        );
+        // `..` after an absent segment is never lexically collapsed.
+        let unresolvable = link.join("absent/../x");
+        assert_eq!(canonicalize_existing_prefix(&unresolvable), unresolvable);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
