@@ -1,6 +1,10 @@
 //! Codex session identity and title adapter.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::SystemTime,
+};
 
 use super::{
     activate_session_id, active_session_id, file_len, looks_like_uuid, process,
@@ -8,7 +12,25 @@ use super::{
     store_source_offset,
 };
 
+#[derive(Default)]
+struct CodexCache {
+    index_stamp: Option<(u64, Option<SystemTime>)>,
+    index_session_id: Option<String>,
+}
+
+static CACHE: Mutex<CodexCache> = Mutex::new(CodexCache {
+    index_stamp: None,
+    index_session_id: None,
+});
+
+pub(super) fn reset() {
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = CodexCache::default();
+    }
+}
+
 pub(super) fn setup(command: &[String]) {
+    reset();
     if let Some(session_id) = resume_id(command) {
         activate_session_id(session_id);
         let _ = refresh();
@@ -26,11 +48,28 @@ pub(super) fn refresh() -> bool {
     let Some(index_path) = index_path() else {
         return changed;
     };
-    let Ok(contents) = std::fs::read_to_string(index_path) else {
+    let Ok(meta) = std::fs::metadata(&index_path) else {
         return changed;
     };
+    let stamp = (meta.len(), meta.modified().ok());
+    let current_session = active_session_id();
+    if !changed
+        && let Ok(cache) = CACHE.lock()
+        && cache.index_stamp == Some(stamp)
+        && cache.index_session_id == current_session
+    {
+        return false;
+    }
 
-    let session_id = if let Some(session_id) = active_session_id() {
+    let Ok(contents) = std::fs::read_to_string(&index_path) else {
+        return changed;
+    };
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.index_stamp = Some(stamp);
+        cache.index_session_id = current_session.clone();
+    }
+
+    let session_id = if let Some(session_id) = current_session {
         session_id
     } else {
         let offset = source_offset().min(contents.len());
@@ -38,6 +77,9 @@ pub(super) fn refresh() -> bool {
             return changed;
         };
         changed |= activate_session_id(&session_id);
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.index_session_id = Some(session_id);
+        }
         return changed | store_session(&sanitize_title(name.as_bytes()));
     };
 
