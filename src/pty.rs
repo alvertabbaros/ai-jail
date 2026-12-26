@@ -41,6 +41,10 @@ static STATUS_BAR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SIGWINCH_PENDING: AtomicBool = AtomicBool::new(false);
 const RESIZE_REDRAW_DELAY: Duration = Duration::from_millis(75);
 const SESSION_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+/// Safety bound for DEC mode 2026 synchronized output: if a child exits
+/// or misbehaves without sending `CSI ? 2026 l`, overlay redraws resume
+/// once this window elapses instead of stalling forever.
+const SYNC_UPDATE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Mark a SIGWINCH as pending. Called from the signal handler.
 pub fn set_sigwinch_pending() {
@@ -300,9 +304,14 @@ struct IoLoop<'a> {
     appearance: TerminalAppearance,
     primary_filter: TerminalFilter,
     status_bar: bool,
+    /// Translates valid terminal controls that `vt100` ignores (REP, HPA,
+    /// CBT, ...) before feeding `self.parser`, keeping cursor tracking and
+    /// alt-screen diff rendering aligned with real terminals.
+    vt_normalizer: Vt100Normalizer,
     /// `CSI 6 n` split across reads of the child PTY.
     cursor_requests: CursorRequestParser,
-    /// Margin resets in the child output, split across reads.
+    /// Margin resets, screen erases, escape parser ground state, and
+    /// DEC 2026 synchronized-output state across reads of the child PTY.
     margin_resets: MarginResetScanner,
     /// A margin reset was seen and the scroll region still has to be
     /// re-established, once the output is back at ground state.
@@ -348,10 +357,28 @@ impl<'a> IoLoop<'a> {
             ),
             primary_filter: TerminalFilter::new(),
             status_bar,
+            vt_normalizer: Vt100Normalizer::default(),
             cursor_requests: CursorRequestParser::default(),
             margin_resets: MarginResetScanner::default(),
             pending_region_repair: false,
         }
+    }
+
+    /// True when injecting proxy escapes (scroll-region repair or
+    /// status-bar overlay) will not split an incomplete child sequence
+    /// or interrupt a DEC 2026 synchronized-output frame.
+    fn can_inject_overlay(&self) -> bool {
+        self.was_alt_screen
+            || (self.margin_resets.at_ground_state()
+                && !self.margin_resets.sync_update_active())
+    }
+
+    fn repair_scroll_region(&mut self) {
+        self.pending_region_repair = false;
+        let (row, col) = self.parser.screen().cursor_position();
+        set_scroll_region(self.stdout, self.content_rows);
+        let seq = format!("\x1b[{};{}H", row + 1, col + 1);
+        write_all_raw(self.stdout, seq.as_bytes());
     }
 
     /// Push existing terminal content into scrollback, clear the
@@ -451,13 +478,14 @@ impl<'a> IoLoop<'a> {
     fn handle_master_read(&mut self, buf: &[u8]) -> std::ops::ControlFlow<()> {
         let replies = cursor_replies(
             &mut self.parser,
+            &mut self.vt_normalizer,
             &mut self.cursor_requests,
             buf,
             true,
         );
         // Every read, on either screen, so a control split across reads
         // is still recognized.
-        let margin_reset = self.margin_resets.feed(buf);
+        let impact = self.margin_resets.feed_impact(buf, self.content_rows);
         let screen = self.parser.screen();
         let now_alt = screen.alternate_screen();
         // Answer from the vt100 cursor unless this chunk is delivered
@@ -508,16 +536,15 @@ impl<'a> IoLoop<'a> {
                 .feed_with_policy(self.stdout, buf, allow_osc_forward);
         }
 
+        let mut needs_redraw = false;
         if now_alt != self.was_alt_screen {
             // Alt screen transition: full re-render, which sets the
             // scroll region itself.
             self.pending_region_repair = false;
             if now_alt {
                 write_all_raw(self.stdout, b"\x1b[r");
-            } else {
-                if self.status_bar {
-                    set_scroll_region(self.stdout, self.content_rows);
-                }
+            } else if self.status_bar {
+                set_scroll_region(self.stdout, self.content_rows);
             }
             write_all_raw(self.stdout, b"\x1b[H\x1b[J");
             // `state_formatted` writes input modes as changes from the
@@ -530,11 +557,13 @@ impl<'a> IoLoop<'a> {
                 .extend_from_slice(&screen.input_mode_diff(&self.prev_screen));
             write_all_raw(self.stdout, &output);
             self.was_alt_screen = now_alt;
+            needs_redraw = true;
         } else if now_alt {
             // Alt screen: cursor-addressed diff, over the whole screen.
             self.pending_region_repair = false;
             let diff = screen.state_diff(&self.prev_screen);
             write_all_raw(self.stdout, &diff);
+            needs_redraw = true;
         } else {
             // Primary screen: raw pass-through for natural scrollback.
             if self.terminal_passthrough {
@@ -544,40 +573,46 @@ impl<'a> IoLoop<'a> {
                 write_all_raw(self.stdout, &filtered);
             }
             // Re-establish the scroll region only after child output
-            // that reset it (see [`MarginResetScanner`]): the restore
-            // trusts vt100's cursor, which can be wrong. Only inject when
-            // the output ends at ground state — otherwise our escapes
-            // corrupt an in-progress CSI/OSC. DECSTBM (\x1b[1;Nr) moves
+            // that reset it (see [`MarginResetScanner`]). Only inject
+            // when the stream is back at ground state and outside a
+            // DEC 2026 synchronized update. DECSTBM (\x1b[1;Nr) moves
             // the cursor home as a side effect; restore via absolute CUP,
             // NOT DECSC/DECRC (which on macOS also save/restore scroll
             // margins and would undo the repair).
-            if margin_reset {
+            if impact.margin_reset {
                 self.pending_region_repair = true;
             }
             if self.status_bar
                 && self.pending_region_repair
-                && ends_at_ground_state(buf)
+                && self.can_inject_overlay()
             {
-                self.pending_region_repair = false;
-                let (row, col) = self.parser.screen().cursor_position();
-                set_scroll_region(self.stdout, self.content_rows);
-                let seq = format!("\x1b[{};{}H", row + 1, col + 1);
-                write_all_raw(self.stdout, seq.as_bytes());
+                self.repair_scroll_region();
+                needs_redraw = true;
             }
+            // Ordinary output stays inside the scroll region and never
+            // touches the overlay rows. Only schedule a status-bar redraw
+            // when a control could have erased or moved into the bar:
+            // avoiding gratuitous redraws also avoids moving the real
+            // cursor away and back via vt100 after every single frame.
+            needs_redraw |= impact.bar_invalidated;
         }
 
+        let screen = self.parser.screen();
         self.prev_screen = screen.clone();
         if self.status_bar {
             crate::statusbar::update_terminal_state(screen);
             // An agent that animates while it waits is never idle, and the
             // child can write over the bar on the primary screen: do not
             // leave a host question to the idle redraw.
-            if crate::terminal_prompt::is_pending()
-                && (now_alt || ends_at_ground_state(buf))
-            {
-                crate::statusbar::redraw();
+            if crate::terminal_prompt::is_pending() {
+                if self.can_inject_overlay() {
+                    crate::statusbar::redraw();
+                } else {
+                    self.pending_redraw = true;
+                }
+            } else if needs_redraw {
+                self.pending_redraw = true;
             }
-            self.pending_redraw = true;
         }
         if self.resize_redraw_key.is_some()
             && self.pending_resize_redraw_at.is_some()
@@ -599,7 +634,7 @@ impl<'a> IoLoop<'a> {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     self.osc.feed_with_policy(self.stdout, &buf[..n], false);
-                    self.parser.process(&buf[..n]);
+                    self.vt_normalizer.process(&mut self.parser, &buf[..n]);
                 }
             }
         }
@@ -624,9 +659,17 @@ impl<'a> IoLoop<'a> {
     /// quiet (no POLLIN on master).
     fn flush_when_idle(&mut self) {
         self.refresh_session_label();
-        if self.status_bar && self.pending_redraw {
-            crate::statusbar::redraw();
-            self.pending_redraw = false;
+        if self.status_bar
+            && (self.pending_redraw || self.pending_region_repair)
+            && self.can_inject_overlay()
+        {
+            if self.pending_region_repair {
+                self.repair_scroll_region();
+            }
+            if self.pending_redraw {
+                crate::statusbar::redraw();
+                self.pending_redraw = false;
+            }
         }
         self.flush_input_escape();
         self.maybe_inject_resize_key();
@@ -1017,52 +1060,106 @@ enum MarginState {
     StringEsc,
 }
 
-/// Notices, across reads of the child PTY, the controls that reset the
-/// real terminal's scroll margins and so expose the status bar row:
-/// DECSTBM (`CSI Ps ; Ps r`, any parameters), DECSTR (`CSI ! p`), and
-/// RIS (`ESC c`). The proxy re-establishes its scroll region only after
-/// one of these, never after ordinary output: restoring the cursor
-/// afterwards needs vt100's idea of where it is, and vt100 ignores
-/// cursor-moving controls that real terminals implement (REP, HPA,
-/// CBT). Bubble Tea v2's renderer emits them for `TERM=alacritty` and
-/// others, so a restore after every read moved the cursor away from
-/// where the child left it and the child's next relative moves drew in
-/// the wrong cells until a resize repainted the screen.
+/// Primary-screen overlay effects observed in one child PTY read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PrimaryStreamImpact {
+    /// DECSTBM, DECSTR, or RIS reset the real terminal's scroll margins.
+    margin_reset: bool,
+    /// A control erased down through the status bar (`ED 0/2/3`),
+    /// reset margins, or addressed a row past `content_rows`.
+    bar_invalidated: bool,
+}
+
+/// Notices, across reads of the child PTY, controls that affect the
+/// status bar or overlay timing:
+/// - margin resets: DECSTBM (`CSI Ps ; Ps r`), DECSTR (`CSI ! p`), RIS
+///   (`ESC c`);
+/// - bar invalidations: `ED`/`DECSED` `0`/`2`/`3` and explicit cursor
+///   moves (`CUP`/`HVP`/`VPA`) targeting rows beyond `content_rows`;
+/// - escape parser ground state (across split reads);
+/// - DEC mode 2026 synchronized output (`CSI ? 2026 h` / `l`).
 ///
 /// Only 7-bit sequences are recognized: in UTF-8 output `0x9b` is also
 /// a continuation byte (e.g. in U+251B), and the primary filter drops
 /// 8-bit C1 controls anyway unless terminal passthrough is on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MarginResetScanner {
     state: MarginState,
-    /// The CSI has a private marker (`<`, `=`, `>`, `?`): `CSI ? Pm r`
-    /// restores DEC private modes, it is not DECSTBM.
-    private: bool,
-    /// The CSI's intermediate byte, if any (`!` for DECSTR).
+    /// Private marker (`<`, `=`, `>`, `?`) on the current CSI, if any.
+    private: Option<u8>,
+    /// Intermediate byte on the current CSI, if any (`!` for DECSTR).
     intermediate: Option<u8>,
+    /// Accumulated CSI parameter bytes (truncated beyond 64 bytes).
+    params: [u8; 64],
+    params_len: usize,
+    /// Timestamp when the child opened DEC mode 2026 synchronized output.
+    sync_update_since: Option<Instant>,
+}
+
+impl Default for MarginResetScanner {
+    fn default() -> Self {
+        Self {
+            state: MarginState::Ground,
+            private: None,
+            intermediate: None,
+            params: [0; 64],
+            params_len: 0,
+            sync_update_since: None,
+        }
+    }
 }
 
 impl MarginResetScanner {
     /// Whether `data` completes at least one margin-resetting control.
+    #[cfg(test)]
     fn feed(&mut self, data: &[u8]) -> bool {
-        let mut reset = false;
-        for &b in data {
-            reset |= self.step(b);
-        }
-        reset
+        self.feed_impact(data, u16::MAX).margin_reset
     }
 
-    fn step(&mut self, b: u8) -> bool {
-        let (next, reset) = match self.state {
-            MarginState::Ground => (Self::ground(b), false),
+    /// Scan `data` and report whether it reset scroll margins or could
+    /// have erased/overwritten the status-bar rows past `content_rows`.
+    fn feed_impact(
+        &mut self,
+        data: &[u8],
+        content_rows: u16,
+    ) -> PrimaryStreamImpact {
+        let mut impact = PrimaryStreamImpact::default();
+        for &b in data {
+            let step = self.step(b, content_rows);
+            impact.margin_reset |= step.margin_reset;
+            impact.bar_invalidated |= step.bar_invalidated;
+        }
+        impact
+    }
+
+    fn at_ground_state(&self) -> bool {
+        self.state == MarginState::Ground
+    }
+
+    fn sync_update_active(&self) -> bool {
+        self.sync_update_since
+            .is_some_and(|since| since.elapsed() < SYNC_UPDATE_TIMEOUT)
+    }
+
+    fn step(&mut self, b: u8, content_rows: u16) -> PrimaryStreamImpact {
+        let (next, impact) = match self.state {
+            MarginState::Ground => {
+                (Self::ground(b), PrimaryStreamImpact::default())
+            }
             MarginState::Esc => self.after_esc(b),
-            MarginState::EscIntermediate => (Self::esc_intermediate(b), false),
-            MarginState::Csi => self.csi(b),
-            MarginState::String => (Self::string(b), false),
-            MarginState::StringEsc => (Self::string_esc(b), false),
+            MarginState::EscIntermediate => {
+                (Self::esc_intermediate(b), PrimaryStreamImpact::default())
+            }
+            MarginState::Csi => self.csi(b, content_rows),
+            MarginState::String => {
+                (Self::string(b), PrimaryStreamImpact::default())
+            }
+            MarginState::StringEsc => {
+                (Self::string_esc(b), PrimaryStreamImpact::default())
+            }
         };
         self.state = next;
-        reset
+        impact
     }
 
     fn ground(b: u8) -> MarginState {
@@ -1073,18 +1170,32 @@ impl MarginResetScanner {
         }
     }
 
-    fn after_esc(&mut self, b: u8) -> (MarginState, bool) {
+    fn after_esc(&mut self, b: u8) -> (MarginState, PrimaryStreamImpact) {
         match b {
             b'[' => {
-                self.private = false;
+                self.private = None;
                 self.intermediate = None;
-                (MarginState::Csi, false)
+                self.params_len = 0;
+                (MarginState::Csi, PrimaryStreamImpact::default())
             }
-            b']' | b'P' | b'X' | b'^' | b'_' => (MarginState::String, false),
-            b'c' => (MarginState::Ground, true),
-            0x1b => (MarginState::Esc, false),
-            0x20..=0x2f => (MarginState::EscIntermediate, false),
-            _ => (MarginState::Ground, false),
+            b']' | b'P' | b'X' | b'^' | b'_' => {
+                (MarginState::String, PrimaryStreamImpact::default())
+            }
+            b'c' => {
+                self.sync_update_since = None;
+                (
+                    MarginState::Ground,
+                    PrimaryStreamImpact {
+                        margin_reset: true,
+                        bar_invalidated: true,
+                    },
+                )
+            }
+            0x1b => (MarginState::Esc, PrimaryStreamImpact::default()),
+            0x20..=0x2f => {
+                (MarginState::EscIntermediate, PrimaryStreamImpact::default())
+            }
+            _ => (MarginState::Ground, PrimaryStreamImpact::default()),
         }
     }
 
@@ -1096,27 +1207,69 @@ impl MarginResetScanner {
         }
     }
 
-    fn csi(&mut self, b: u8) -> (MarginState, bool) {
+    fn csi(
+        &mut self,
+        b: u8,
+        content_rows: u16,
+    ) -> (MarginState, PrimaryStreamImpact) {
         match b {
             0x3c..=0x3f => {
-                self.private = true;
-                (MarginState::Csi, false)
+                if self.params_len == 0 && self.private.is_none() {
+                    self.private = Some(b);
+                }
+                (MarginState::Csi, PrimaryStreamImpact::default())
             }
-            0x30..=0x3b => (MarginState::Csi, false),
+            0x30..=0x3b => {
+                if self.params_len < self.params.len() {
+                    self.params[self.params_len] = b;
+                    self.params_len += 1;
+                }
+                (MarginState::Csi, PrimaryStreamImpact::default())
+            }
             0x20..=0x2f => {
                 self.intermediate = Some(b);
-                (MarginState::Csi, false)
+                (MarginState::Csi, PrimaryStreamImpact::default())
             }
             0x40..=0x7e => {
-                let reset = !self.private
+                let params = &self.params[..self.params_len];
+                if self.private == Some(b'?')
+                    && self.intermediate.is_none()
+                    && matches!(b, b'h' | b'l')
+                    && csi_has_mode(params, b"2026")
+                {
+                    self.sync_update_since = (b == b'h').then(Instant::now);
+                }
+                let margin_reset = self.private.is_none()
                     && matches!(
                         (self.intermediate, b),
                         (None, b'r') | (Some(b'!'), b'p')
                     );
-                (MarginState::Ground, reset)
+                if self.private.is_none()
+                    && self.intermediate == Some(b'!')
+                    && b == b'p'
+                {
+                    self.sync_update_since = None;
+                }
+                let ed_hits_bar = matches!(self.private, None | Some(b'?'))
+                    && self.intermediate.is_none()
+                    && b == b'J'
+                    && matches!(first_csi_param_0(params), 0 | 2 | 3);
+                let cursor_hits_bar = self.private.is_none()
+                    && self.intermediate.is_none()
+                    && matches!(b, b'H' | b'f' | b'd')
+                    && first_csi_param_1(params) > content_rows;
+                (
+                    MarginState::Ground,
+                    PrimaryStreamImpact {
+                        margin_reset,
+                        bar_invalidated: margin_reset
+                            || ed_hits_bar
+                            || cursor_hits_bar,
+                    },
+                )
             }
-            0x1b => (MarginState::Esc, false),
-            _ => (MarginState::Csi, false),
+            0x1b => (MarginState::Esc, PrimaryStreamImpact::default()),
+            _ => (MarginState::Csi, PrimaryStreamImpact::default()),
         }
     }
 
@@ -1137,12 +1290,448 @@ impl MarginResetScanner {
     }
 }
 
+/// First `;`-separated decimal CSI parameter with default `0`.
+fn first_csi_param_0(params: &[u8]) -> u16 {
+    let first = params.split(|&b| b == b';').next().unwrap_or(&[]);
+    let mut val: u16 = 0;
+    for &b in first {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        val = val.saturating_mul(10).saturating_add(u16::from(b - b'0'));
+    }
+    val
+}
+
+/// First `;`-separated decimal CSI parameter with default `1` (0 maps to 1).
+fn first_csi_param_1(params: &[u8]) -> u16 {
+    match first_csi_param_0(params) {
+        0 => 1,
+        n => n,
+    }
+}
+
+/// Whether a `;`-separated CSI parameter list contains `mode`
+/// (ignoring leading zeros).
+fn csi_has_mode(params: &[u8], mode: &[u8]) -> bool {
+    params.split(|&b| b == b';').any(|part| {
+        let trimmed = part.iter().copied().skip_while(|&b| b == b'0');
+        trimmed.eq(mode.iter().copied())
+    })
+}
+
+/// Parser state for [`Vt100Normalizer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Vt100NormState {
+    #[default]
+    Ground,
+    Esc,
+    EscIntermediate,
+    Csi,
+    SkipCsi,
+    String,
+    StringEsc,
+}
+
+/// Streaming adapter that translates valid terminal controls ignored by
+/// `vt100 0.16` into equivalent sequences `vt100` understands before
+/// feeding `vt100::Parser::process`.
+///
+/// Only the virtual terminal sees the normalized bytes; the real host
+/// terminal on the primary screen still receives the child's stream
+/// directly. Translating `REP`, `HPA`, `HVP`, `HPR`, `VPR`, `CBT`,
+/// `CHT`, `SCOSC`/`SCORC`, `DECSTR`, `DECSET`/`DECRST` `1047`/`1048`,
+/// `IND` and `NEL` keeps `vt100`'s cursor aligned with Bubble Tea v2
+/// (e.g. `agy` with `TERM=alacritty`) for `CSI 6 n` replies, status-bar
+/// restores, `SIGWINCH`, and alternate-screen `state_diff` rendering.
+#[derive(Debug, Default)]
+struct Vt100Normalizer {
+    state: Vt100NormState,
+    seq: Vec<u8>,
+    utf8_buf: [u8; 4],
+    utf8_len: u8,
+    utf8_expected: u8,
+    last_char: Option<char>,
+}
+
+const VT100_MAX_CSI_LEN: usize = 256;
+const VT100_MAX_REP_CELLS: usize = 65_536;
+
+impl Vt100Normalizer {
+    fn process(&mut self, parser: &mut vt100::Parser, data: &[u8]) {
+        let mut out = Vec::with_capacity(data.len());
+        for &b in data {
+            self.step(parser, b, &mut out);
+        }
+        if !out.is_empty() {
+            parser.process(&out);
+        }
+    }
+
+    fn reset_utf8(&mut self) {
+        self.utf8_len = 0;
+        self.utf8_expected = 0;
+    }
+
+    fn step(&mut self, parser: &mut vt100::Parser, b: u8, out: &mut Vec<u8>) {
+        match self.state {
+            Vt100NormState::Ground => self.ground(b, out),
+            Vt100NormState::Esc => self.esc(b, out),
+            Vt100NormState::EscIntermediate => self.esc_intermediate(b, out),
+            Vt100NormState::Csi => self.csi(parser, b, out),
+            Vt100NormState::SkipCsi => self.skip_csi(b, out),
+            Vt100NormState::String => self.string(b, out),
+            Vt100NormState::StringEsc => self.string_esc(b, out),
+        }
+    }
+
+    fn ground(&mut self, b: u8, out: &mut Vec<u8>) {
+        if self.utf8_expected > 0 {
+            if (0x80..=0xbf).contains(&b) {
+                let idx = usize::from(self.utf8_len);
+                self.utf8_buf[idx] = b;
+                self.utf8_len += 1;
+                out.push(b);
+                if self.utf8_len == self.utf8_expected {
+                    let len = usize::from(self.utf8_len);
+                    self.last_char = std::str::from_utf8(&self.utf8_buf[..len])
+                        .ok()
+                        .and_then(|s| s.chars().next())
+                        .filter(|c| !c.is_control());
+                    self.reset_utf8();
+                }
+                return;
+            }
+            self.reset_utf8();
+            self.last_char = None;
+        }
+        match b {
+            0x1b => {
+                self.seq.clear();
+                self.seq.push(b);
+                self.state = Vt100NormState::Esc;
+            }
+            0x20..=0x7e => {
+                out.push(b);
+                self.last_char = Some(char::from(b));
+            }
+            0xc2..=0xf4 => {
+                self.utf8_buf[0] = b;
+                self.utf8_len = 1;
+                self.utf8_expected = match b {
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    _ => 4,
+                };
+                out.push(b);
+            }
+            0x9b => {
+                self.seq.clear();
+                self.seq.push(b);
+                self.state = Vt100NormState::Csi;
+            }
+            0x90 | 0x9d | 0x9e | 0x9f => {
+                out.push(b);
+                self.last_char = None;
+                self.state = Vt100NormState::String;
+            }
+            _ => {
+                out.push(b);
+                self.last_char = None;
+            }
+        }
+    }
+
+    fn esc(&mut self, b: u8, out: &mut Vec<u8>) {
+        match b {
+            b'[' => {
+                self.seq.push(b);
+                self.state = Vt100NormState::Csi;
+            }
+            b']' | b'P' | b'X' | b'^' | b'_' => {
+                out.extend_from_slice(&self.seq);
+                out.push(b);
+                self.seq.clear();
+                self.state = Vt100NormState::String;
+            }
+            0x20..=0x2f => {
+                out.extend_from_slice(&self.seq);
+                out.push(b);
+                self.seq.clear();
+                self.last_char = None;
+                self.state = Vt100NormState::EscIntermediate;
+            }
+            b'D' => {
+                // IND (Index): same vertical movement + scroll as LF.
+                self.seq.clear();
+                out.push(b'\n');
+                self.last_char = None;
+                self.state = Vt100NormState::Ground;
+            }
+            b'E' => {
+                // NEL (Next Line): CR + LF.
+                self.seq.clear();
+                out.extend_from_slice(b"\r\n");
+                self.last_char = None;
+                self.state = Vt100NormState::Ground;
+            }
+            0x1b => {
+                out.extend_from_slice(&self.seq);
+                self.seq.clear();
+                self.seq.push(b);
+            }
+            _ => {
+                out.extend_from_slice(&self.seq);
+                out.push(b);
+                self.seq.clear();
+                self.last_char = None;
+                self.state = Vt100NormState::Ground;
+            }
+        }
+    }
+
+    fn esc_intermediate(&mut self, b: u8, out: &mut Vec<u8>) {
+        if b == 0x1b {
+            self.seq.clear();
+            self.seq.push(b);
+            self.state = Vt100NormState::Esc;
+            return;
+        }
+        out.push(b);
+        if !(0x20..=0x2f).contains(&b) {
+            self.state = Vt100NormState::Ground;
+        }
+    }
+
+    fn csi(&mut self, parser: &mut vt100::Parser, b: u8, out: &mut Vec<u8>) {
+        if b == 0x1b {
+            out.extend_from_slice(&self.seq);
+            self.seq.clear();
+            self.seq.push(b);
+            self.state = Vt100NormState::Esc;
+            return;
+        }
+        if (0x40..=0x7e).contains(&b) {
+            self.dispatch_csi(parser, b, out);
+            self.seq.clear();
+            self.state = Vt100NormState::Ground;
+            return;
+        }
+        if self.seq.len() < VT100_MAX_CSI_LEN {
+            self.seq.push(b);
+        } else {
+            out.extend_from_slice(&self.seq);
+            out.push(b);
+            self.seq.clear();
+            self.last_char = None;
+            self.state = Vt100NormState::SkipCsi;
+        }
+    }
+
+    fn skip_csi(&mut self, b: u8, out: &mut Vec<u8>) {
+        if b == 0x1b {
+            self.seq.clear();
+            self.seq.push(b);
+            self.state = Vt100NormState::Esc;
+            return;
+        }
+        out.push(b);
+        if (0x40..=0x7e).contains(&b) {
+            self.state = Vt100NormState::Ground;
+        }
+    }
+
+    fn string(&mut self, b: u8, out: &mut Vec<u8>) {
+        out.push(b);
+        match b {
+            0x07 | 0x9c => self.state = Vt100NormState::Ground,
+            0x1b => self.state = Vt100NormState::StringEsc,
+            _ => {}
+        }
+    }
+
+    fn string_esc(&mut self, b: u8, out: &mut Vec<u8>) {
+        out.push(b);
+        self.state = match b {
+            b'\\' | 0x9c => Vt100NormState::Ground,
+            0x1b => Vt100NormState::StringEsc,
+            _ => Vt100NormState::String,
+        };
+    }
+
+    fn dispatch_csi(
+        &mut self,
+        parser: &mut vt100::Parser,
+        final_b: u8,
+        out: &mut Vec<u8>,
+    ) {
+        let body = if let Some(rest) = self.seq.strip_prefix(b"\x1b[") {
+            rest
+        } else if let Some(rest) = self.seq.strip_prefix(&[0x9b]) {
+            rest
+        } else {
+            out.extend_from_slice(&self.seq);
+            out.push(final_b);
+            self.last_char = None;
+            return;
+        };
+
+        let (private, rest) = match body.first().copied() {
+            Some(p @ 0x3c..=0x3f) => (Some(p), &body[1..]),
+            _ => (None, body),
+        };
+        let split = rest
+            .iter()
+            .position(|&c| (0x20..=0x2f).contains(&c))
+            .unwrap_or(rest.len());
+        let (params, inter) = (&rest[..split], &rest[split..]);
+
+        match (private, inter, final_b) {
+            (None, b"", b'b') => {
+                // REP: repeat the preceding graphic character.
+                if let Some(ch) = self.last_char {
+                    let (rows, cols) = parser.screen().size();
+                    let cap = (usize::from(rows) * usize::from(cols))
+                        .min(VT100_MAX_REP_CELLS);
+                    let count = usize::from(first_csi_param_1(params)).min(cap);
+                    let mut enc = [0u8; 4];
+                    let bytes = ch.encode_utf8(&mut enc).as_bytes();
+                    out.reserve(bytes.len().saturating_mul(count));
+                    for _ in 0..count {
+                        out.extend_from_slice(bytes);
+                    }
+                }
+            }
+            (None, b"", b'`') => {
+                // HPA -> CHA.
+                out.extend_from_slice(b"\x1b[");
+                out.extend_from_slice(params);
+                out.push(b'G');
+                self.last_char = None;
+            }
+            (None, b"", b'f') => {
+                // HVP -> CUP.
+                out.extend_from_slice(b"\x1b[");
+                out.extend_from_slice(params);
+                out.push(b'H');
+                self.last_char = None;
+            }
+            (None, b"", b'a') => {
+                // HPR -> CUF.
+                out.extend_from_slice(b"\x1b[");
+                out.extend_from_slice(params);
+                out.push(b'C');
+                self.last_char = None;
+            }
+            (None, b"", b'e') => {
+                // VPR -> CUD.
+                out.extend_from_slice(b"\x1b[");
+                out.extend_from_slice(params);
+                out.push(b'B');
+                self.last_char = None;
+            }
+            (None, b"", b'Z') => {
+                // CBT: step back N 8-column tab stops.
+                if !out.is_empty() {
+                    parser.process(out);
+                    out.clear();
+                }
+                let n = first_csi_param_1(params);
+                let mut col = parser.screen().cursor_position().1;
+                for _ in 0..n {
+                    col = col.saturating_sub(1) / 8 * 8;
+                    if col == 0 {
+                        break;
+                    }
+                }
+                let seq = format!("\x1b[{}G", col + 1);
+                out.extend_from_slice(seq.as_bytes());
+                self.last_char = None;
+            }
+            (None, b"", b'I') => {
+                // CHT: advance N 8-column tab stops via HT.
+                let cols = parser.screen().size().1;
+                let max_tabs = (cols / 8).saturating_add(1);
+                let n = first_csi_param_1(params).min(max_tabs);
+                for _ in 0..n {
+                    out.push(b'\t');
+                }
+                self.last_char = None;
+            }
+            (None, b"", b's') if params.is_empty() => {
+                // SCOSC -> DECSC (DECSLRM has parameters and stays raw).
+                out.extend_from_slice(b"\x1b7");
+                self.last_char = None;
+            }
+            (None, b"", b'u') if params.is_empty() => {
+                // SCORC -> DECRC (Kitty keyboard has a private prefix).
+                out.extend_from_slice(b"\x1b8");
+                self.last_char = None;
+            }
+            (None, b"!", b'p') => {
+                // DECSTR: soft reset without moving the cursor.
+                if !out.is_empty() {
+                    parser.process(out);
+                    out.clear();
+                }
+                let (row, col) = parser.screen().cursor_position();
+                let seq = format!(
+                    "\x1b[r\x1b[?6l\x1b[?1l\x1b>\x1b[0m\x1b[?25h\x1b[{};{}H",
+                    row + 1,
+                    col + 1
+                );
+                out.extend_from_slice(seq.as_bytes());
+                self.last_char = None;
+            }
+            (Some(b'?'), b"", b'h' | b'l')
+                if csi_has_mode(params, b"1047")
+                    || csi_has_mode(params, b"1048") =>
+            {
+                for part in params.split(|&c| c == b';') {
+                    let trimmed: Vec<u8> = part
+                        .iter()
+                        .copied()
+                        .skip_while(|&c| c == b'0')
+                        .collect();
+                    match trimmed.as_slice() {
+                        b"1047" => {
+                            out.extend_from_slice(b"\x1b[?47");
+                            out.push(final_b);
+                        }
+                        b"1048" => {
+                            out.extend_from_slice(if final_b == b'h' {
+                                b"\x1b7"
+                            } else {
+                                b"\x1b8"
+                            });
+                        }
+                        _ => {
+                            out.extend_from_slice(b"\x1b[?");
+                            out.extend_from_slice(part);
+                            out.push(final_b);
+                        }
+                    }
+                }
+                self.last_char = None;
+            }
+            _ => {
+                out.extend_from_slice(&self.seq);
+                out.push(final_b);
+                if !(private.is_none() && inter.is_empty() && final_b == b'm') {
+                    self.last_char = None;
+                }
+            }
+        }
+    }
+}
+
 /// CPR for a 0-based vt100 cursor. The terminal report is 1-based.
 fn cursor_position_report(row: u16, col: u16) -> Vec<u8> {
     format!("\x1b[{};{}R", row + 1, col + 1).into_bytes()
 }
 
-/// Feed `data` to `parser` and build one CPR per completed `CSI 6 n`.
+/// Feed `data` to `parser` (via `normalizer`) and build one CPR per
+/// completed `CSI 6 n`.
 ///
 /// The cursor is read when the request completes, so later bytes in the
 /// same chunk do not change that report. `synthesize` is false when the
@@ -1150,25 +1739,26 @@ fn cursor_position_report(row: u16, col: u16) -> Vec<u8> {
 /// screen and the scanner still advance, and no local report is built.
 fn cursor_replies(
     parser: &mut vt100::Parser,
+    normalizer: &mut Vt100Normalizer,
     requests: &mut CursorRequestParser,
     data: &[u8],
     synthesize: bool,
 ) -> Vec<u8> {
     let ends = requests.observe(data);
     if !synthesize || ends.is_empty() {
-        parser.process(data);
+        normalizer.process(parser, data);
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut start = 0;
     for end in ends {
-        parser.process(&data[start..end]);
+        normalizer.process(parser, &data[start..end]);
         start = end;
         let (row, col) = parser.screen().cursor_position();
         out.extend(cursor_position_report(row, col));
     }
     if start < data.len() {
-        parser.process(&data[start..]);
+        normalizer.process(parser, &data[start..]);
     }
     out
 }
@@ -2176,6 +2766,7 @@ impl OscForwarder {
 /// escape parser.  If `false`, the buffer ends mid-sequence and
 /// injecting our own escape codes would corrupt the child's
 /// incomplete CSI/OSC/DCS.
+#[cfg(test)]
 fn ends_at_ground_state(data: &[u8]) -> bool {
     // 0 = ground, 1 = ESC, 2 = CSI params, 3 = string (OSC/DCS)
     let mut st: u8 = 0;
@@ -3742,11 +4333,13 @@ mod tests {
 
     fn cursor_replies(chunks: &[&[u8]], synthesize: bool) -> Vec<u8> {
         let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut normalizer = super::Vt100Normalizer::default();
         let mut requests = super::CursorRequestParser::default();
         let mut out = Vec::new();
         for chunk in chunks {
             out.extend(super::cursor_replies(
                 &mut parser,
+                &mut normalizer,
                 &mut requests,
                 chunk,
                 synthesize,
@@ -3806,16 +4399,23 @@ mod tests {
         // report from the vt100 model would race that reply. The cursor
         // still moves, so a later local answer uses that position.
         let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut normalizer = super::Vt100Normalizer::default();
         let mut requests = super::CursorRequestParser::default();
         let silent = super::cursor_replies(
             &mut parser,
+            &mut normalizer,
             &mut requests,
             b"\x1b[3;3H\x1b[6n",
             false,
         );
         assert!(silent.is_empty());
-        let answered =
-            super::cursor_replies(&mut parser, &mut requests, b"\x1b[6n", true);
+        let answered = super::cursor_replies(
+            &mut parser,
+            &mut normalizer,
+            &mut requests,
+            b"\x1b[6n",
+            true,
+        );
         assert_eq!(answered, b"\x1b[3;3R");
     }
 
@@ -4022,6 +4622,149 @@ mod tests {
         assert_eq!(
             out.windows(region.len()).filter(|w| *w == region).count(),
             1
+        );
+    }
+
+    #[test]
+    fn vt100_normalizer_tracks_rep_hpa_cbt_and_split_utf8() {
+        // REP (ASCII + split UTF-8), HPA, HVP, HPR, VPR, CBT, CHT,
+        // SCOSC/SCORC, DECSTR, IND, NEL.
+        assert_eq!(cursor_replies(&[b"ab\x1b[5bZ\x1b[6n"], true), b"\x1b[1;9R");
+        assert_eq!(
+            cursor_replies(&[b"\xe2\x94", b"\x80\x1b[5b\x1b[6n"], true),
+            b"\x1b[1;7R"
+        );
+        assert_eq!(cursor_replies(&[b"\x1b[10`\x1b[6n"], true), b"\x1b[1;10R");
+        assert_eq!(cursor_replies(&[b"\x1b[3;7f\x1b[6n"], true), b"\x1b[3;7R");
+        assert_eq!(
+            cursor_replies(&[b"\x1b[2;3H\x1b[4a\x1b[2e\x1b[6n"], true),
+            b"\x1b[4;7R"
+        );
+        // Column 17 (0-based 16) -> CBT 1 -> col 9 (0-based 8);
+        // CBT 1 again -> col 1 (0-based 0).
+        assert_eq!(
+            cursor_replies(&[b"\x1b[1;17H\x1b[Z\x1b[6n\x1b[Z\x1b[6n"], true),
+            b"\x1b[1;9R\x1b[1;1R"
+        );
+        // Column 13 (0-based 12) -> CBT 2 -> col 1 (0-based 0).
+        assert_eq!(
+            cursor_replies(&[b"\x1b[1;13H\x1b[2Z\x1b[6n"], true),
+            b"\x1b[1;1R"
+        );
+        // CHT 2 from col 1 -> col 17 (0-based 16).
+        assert_eq!(cursor_replies(&[b"\x1b[2I\x1b[6n"], true), b"\x1b[1;17R");
+        // SCOSC/SCORC saves and restores cursor; Kitty CSI ? 1 u does not.
+        assert_eq!(
+            cursor_replies(
+                &[b"\x1b[4;6H\x1b[s\x1b[1;1H\x1b[?1u\x1b[6n\x1b[u\x1b[6n"],
+                true
+            ),
+            b"\x1b[1;1R\x1b[4;6R"
+        );
+        // DECSTR preserves cursor while resetting margins/attrs.
+        assert_eq!(
+            cursor_replies(&[b"\x1b[5;9H\x1b[!p\x1b[6n"], true),
+            b"\x1b[5;9R"
+        );
+        // IND and NEL move down / next line.
+        assert_eq!(
+            cursor_replies(&[b"\x1b[2;5H\x1bD\x1b[6n\x1bE\x1b[6n"], true),
+            b"\x1b[3;5R\x1b[4;1R"
+        );
+    }
+
+    #[test]
+    fn alt_screen_diff_preserves_rep_and_hpa() {
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut normalizer = super::Vt100Normalizer::default();
+        normalizer.process(
+            &mut parser,
+            b"\x1b[?1049h\x1b[1;1H\xe2\x94\x80\x1b[5b\x1b[10`X",
+        );
+        assert!(parser.screen().alternate_screen());
+        let row = parser.screen().rows(0, 12).next().unwrap();
+        assert_eq!(row, "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}   X");
+    }
+
+    #[test]
+    fn primary_output_does_not_schedule_gratuitous_statusbar_redraw() {
+        let (_master_r, master_w) = nix::unistd::pipe().unwrap();
+        let (_out_r, out_w) = nix::unistd::pipe().unwrap();
+        let mut io = super::IoLoop::new(
+            master_w.as_raw_fd(),
+            24,
+            80,
+            None,
+            false,
+            false,
+            true,
+        );
+        io.stdout = out_w.as_raw_fd();
+
+        // Ordinary output (including REP/HPA/ED 1) stays inside the
+        // scroll region and must not trigger an idle status-bar redraw.
+        let _ = io.handle_master_read(b"ab\x1b[5bZ\x1b[10`\x1b[1J");
+        assert!(!io.pending_redraw);
+
+        // ED 0 / ED 2 can erase the status bar rows and must schedule
+        // a redraw.
+        let _ = io.handle_master_read(b"\x1b[J");
+        assert!(io.pending_redraw);
+        io.pending_redraw = false;
+
+        // Explicit move into row 24 (> content_rows=23) also invalidates.
+        let _ = io.handle_master_read(b"\x1b[24;1H");
+        assert!(io.pending_redraw);
+    }
+
+    #[test]
+    fn sync_update_and_split_osc_defer_region_repair_and_overlay() {
+        let (_master_r, master_w) = nix::unistd::pipe().unwrap();
+        let (out_r, out_w) = nix::unistd::pipe().unwrap();
+        let mut io = super::IoLoop::new(
+            master_w.as_raw_fd(),
+            24,
+            80,
+            None,
+            false,
+            false,
+            true,
+        );
+        io.stdout = out_w.as_raw_fd();
+
+        // DEC 2026 open: region repair must wait until CSI ? 2026 l.
+        let _ = io.handle_master_read(b"\x1b[?2026h\x1b[rX");
+        assert!(io.pending_region_repair);
+        assert!(!io.can_inject_overlay());
+
+        // Middle of a split OSC stays non-ground even when the chunk
+        // itself contains only plain text.
+        let _ = io.handle_master_read(b"\x1b[?2026l\x1b]0;ti");
+        assert!(!io.can_inject_overlay());
+        let _ = io.handle_master_read(b"tle");
+        assert!(!io.can_inject_overlay());
+        let _ = io.handle_master_read(b"\x07Y");
+        assert!(io.can_inject_overlay());
+        assert!(!io.pending_region_repair);
+
+        drop(out_w);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match nix::unistd::read(out_r.as_raw_fd(), &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        let region = b"\x1b[1;23r";
+        let at = out
+            .windows(region.len())
+            .position(|w| w == region)
+            .expect("no region repair");
+        assert!(
+            out[..at].ends_with(b"Y"),
+            "repair emitted before sync/OSC ended: {:?}",
+            String::from_utf8_lossy(&out)
         );
     }
 }
