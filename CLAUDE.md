@@ -24,6 +24,7 @@ src/
     seatbelt.rs   -- sandbox-exec SBPL profile generation (macOS)
   pty.rs          -- PTY proxy with vt100 virtual terminal (raw mode, IO loop, diff rendering)
   statusbar.rs    -- persistent terminal status bar overlay (redraw, update check)
+  terminal_prompt.rs -- --prompt-hosts question in the status bar, for SSH sessions
   signals.rs      -- signal forwarding + child process reaping
   teardown/       -- in-sandbox reaper: stops what outlives the command, reports it (Linux)
   output.rs       -- colored terminal output helpers (raw ANSI, no deps)
@@ -132,6 +133,8 @@ must durably verify its external destination before deleting the source.
     carrier-grade NAT answers must be identified as internal in the prompt.
     Notification lookup must not use untrusted `PATH`, and timeout, dismissal,
     missing helpers, malformed answers, and helper errors must fail closed.
+    Over SSH the status bar asks instead; the agent's input must stay
+    byte-identical whenever no question is on screen.
 
 - `project_strategy` (`basename` default, `repo-root`) is global-only: a
   per-invocation flag or a project file must never select it, because it
