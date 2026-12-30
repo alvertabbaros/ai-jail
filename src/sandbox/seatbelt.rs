@@ -511,11 +511,12 @@ fn generate_launch_profile(
     );
     let ssh_agent = if ssh_active(config) {
         std::env::var_os("SSH_AUTH_SOCK").and_then(|path| {
-            resolve_ssh_agent(Path::new(&path), &user_deny_paths)
+            resolve_unix_socket(Path::new(&path), &user_deny_paths)
         })
     } else {
         None
     };
+    let mapped_sockets = mapped_unix_sockets(config, &deny_paths);
     let user_deny_paths: Vec<_> = user_deny_paths
         .iter()
         .map(|path| canonicalize_or_keep(path))
@@ -584,6 +585,7 @@ fn generate_launch_profile(
     push_allow_pty_section(&mut profile, config);
     push_network_section(&mut profile, config, proxy_port);
     push_ssh_section(&mut profile, config, ssh_agent.as_deref());
+    push_mapped_sockets_section(&mut profile, &mapped_sockets);
     let is_claude = config.has_harness("claude");
     push_file_read_section(
         &mut profile,
@@ -614,10 +616,10 @@ fn generate_launch_profile(
     Ok((profile, ssh_agent))
 }
 
-/// Resolve the ambient socket before exposing it. Walk each link and its
+/// Resolve a host socket before exposing it. Walk each link and its
 /// ancestors so an explicit restriction still applies when a link leads
-/// outside the restricted directory. The child uses the resolved path.
-fn resolve_ssh_agent(path: &Path, denied: &[PathBuf]) -> Option<PathBuf> {
+/// outside the restricted directory. The rule names the resolved path.
+fn resolve_unix_socket(path: &Path, denied: &[PathBuf]) -> Option<PathBuf> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::Component;
 
@@ -1072,6 +1074,41 @@ fn push_ssh_section(
             "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))\n\n"
         ));
     }
+}
+
+/// Sockets named by `--map` or `--rw-map`. Only the exact path counts: a
+/// mapped directory does not open the sockets inside it.
+fn mapped_unix_sockets(config: &Config, denied: &[PathBuf]) -> Vec<PathBuf> {
+    if config.lockdown_enabled() || config.browser_profile().is_some() {
+        return Vec::new();
+    }
+    config
+        .ro_maps
+        .iter()
+        .chain(config.rw_maps.iter())
+        .filter_map(|map| {
+            resolve_unix_socket(&crate::config::map_source(map), denied)
+        })
+        .collect()
+}
+
+/// On Linux a mapped Unix socket can be connected to: the bind mount is
+/// enough. Seatbelt checks the connection as `network-outbound`, so the file
+/// rules of a map leave the socket visible and every connect refused. Name
+/// each mapped socket, so the same map works on both systems.
+fn push_mapped_sockets_section(profile: &mut String, sockets: &[PathBuf]) {
+    if sockets.is_empty() {
+        return;
+    }
+    profile.push_str("; Mapped Unix sockets (--map / --rw-map)\n");
+    profile.push_str("(allow system-socket (socket-domain AF_UNIX))\n");
+    for socket in sockets {
+        profile.push_str(&format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{}\")))\n",
+            sbpl_path(socket)
+        ));
+    }
+    profile.push('\n');
 }
 
 /// `--ssh` applies outside lockdown and browser mode, as on Linux.
@@ -3774,9 +3811,69 @@ mod tests {
     }
 
     #[test]
+    fn mapped_unix_socket_is_connectable() {
+        let (root, project, socket, _listener) = ssh_agent_fixture("map");
+        // The socket beside the mapped one, as a full-access twin would be.
+        let other = root.join("other.sock");
+        let _other = std::os::unix::net::UnixListener::bind(&other).unwrap();
+        let base = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            ..Config::default()
+        };
+        let mapped = Config {
+            ro_maps: vec![socket.clone()],
+            ..base.clone()
+        };
+        let rule = ssh_agent_rule(&socket);
+        let profile = generate_sbpl_profile(&mapped, &project);
+        assert!(profile.contains(&rule), "missing {rule}:\n{profile}");
+        assert!(!profile.contains(&ssh_agent_rule(&other)));
+        let rw = Config {
+            rw_maps: vec![socket.clone()],
+            ..base.clone()
+        };
+        assert!(generate_sbpl_profile(&rw, &project).contains(&rule));
+
+        for (label, config) in [
+            ("no map", base.clone()),
+            (
+                "directory map",
+                Config {
+                    ro_maps: vec![root.clone()],
+                    ..base.clone()
+                },
+            ),
+            (
+                "deny-path",
+                Config {
+                    deny_paths: vec![socket.clone()],
+                    ..mapped.clone()
+                },
+            ),
+            (
+                "lockdown",
+                Config {
+                    lockdown: Some(true),
+                    ..mapped.clone()
+                },
+            ),
+        ] {
+            let other = generate_sbpl_profile(&config, &project);
+            assert!(!other.contains("remote unix-socket"), "{label}");
+        }
+
+        if can_run_live_connect_check() {
+            assert!(connects_under_profile(&profile, &socket));
+            assert!(!connects_under_profile(&profile, &other));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn ssh_agent_socket_reached_through_symlinks() {
         // Agents such as 1Password are often reached through a symlinked
-        // SSH_AUTH_SOCK. `resolve_ssh_agent` resolves the symlink chain and
+        // SSH_AUTH_SOCK. `resolve_unix_socket` resolves the symlink chain and
         // forwards the canonical socket path to both Seatbelt and the child.
         let _env = ENV_LOCK.lock().unwrap();
         let (root, project, socket, _listener) = ssh_agent_fixture("ssh-ln");

@@ -300,6 +300,11 @@ that create, lock and remove a fixed-path file on every run. A missing `--map`
 is skipped on both. A missing map that resolves into the trusted config store,
 including through a symlinked parent, is refused like an existing one.
 
+A map that names a Unix socket also lets the sandbox connect to it, read-only
+map included. On Linux the bind mount is enough; on macOS ai-jail adds one
+outbound rule for that exact path. There the socket must exist at launch, and
+mapping its directory does not open it. `--deny-path` and `--lockdown` win.
+
 macOS starts with no global reads, network, or host IPC, and supports the same
 opt-in `--agent-state` credential mounts as Linux. Filtered egress
 (`--allow-host`) replaces the blanket network denial with one endpoint-scoped
