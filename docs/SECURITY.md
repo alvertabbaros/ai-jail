@@ -304,7 +304,11 @@ mDNSResponder even when `connect()` is denied, so a low-bandwidth DNS channel
 remains (the same gap Anthropic's sandbox-runtime documents). Signalling between processes
 inside the same sandbox is always allowed (`signal` targeting `same-sandbox`),
 so an agent can manage the workers it spawns; signalling host processes stays
-denied without `--macos-host-ipc`. `--macos-chromium` is a much narrower
+denied without `--macos-host-ipc`. Process information follows the same line:
+the jail can inspect its own processes, but not the arguments or environment of
+host ones (`kern.procargs2`), which often hold tokens. Host process names and
+ids stay readable through `sysctl kern.proc`.
+`--macos-chromium` is a much narrower
 opt-in for headless Chromium: it lets the browser register and look up its own
 `<bundle id>.MachPortRendezvousServer.<pid>` service and nothing else. Without
 it the browser dies on the denied `mach-register`, and `--macos-host-ipc`
