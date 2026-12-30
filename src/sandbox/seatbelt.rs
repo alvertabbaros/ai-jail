@@ -583,7 +583,6 @@ fn generate_launch_profile(
     push_pasteboard_section(&mut profile, config);
     push_allow_pty_section(&mut profile, config);
     push_network_section(&mut profile, config, proxy_port);
-    push_codex_control_socket_section(&mut profile, config);
     push_ssh_section(&mut profile, config, ssh_agent.as_deref());
     let is_claude = config.has_harness("claude");
     push_file_read_section(
@@ -949,6 +948,7 @@ fn push_network_section(
             profile.push_str("(allow network-inbound)\n");
             profile.push_str("(allow network-bind)\n");
             profile.push_str("(allow system-socket)\n\n");
+            push_codex_daemon_deny_section(profile);
         }
         crate::config::NetworkMode::Filtered => {
             // Filtered egress: no blanket network rules, no inbound or
@@ -1015,43 +1015,28 @@ fn push_forward_ports_section(profile: &mut String, config: &Config) {
     profile.push('\n');
 }
 
-/// Codex 0.16x moved the interactive client onto a persistent app-server
-/// daemon. Its control plane is a Unix socket, so Seatbelt classifies the
-/// connection as `network-outbound` even though no network access is wanted.
-/// Allow only Codex's own control socket when its trusted agent state is
-/// mounted; do not widen the sandbox to arbitrary Unix sockets or TCP. The
-/// daemon creates its socket after the profile is built, so the canonical
-/// target is not always available yet. Its per-user runtime path is stable
-/// even though the socket's hash changes between starts.
-fn push_codex_control_socket_section(profile: &mut String, config: &Config) {
-    if config.lockdown_enabled()
-        || !config.agent_state_enabled()
-        || !config.has_harness("codex")
-    {
-        return;
-    }
-
-    let socket = super::home_dir()
-        .join(".codex/app-server-control/app-server-control.sock");
-    // The daemon exposes this as a symlink into its per-user runtime
-    // directory. Seatbelt evaluates the resolved Unix-socket endpoint, so
-    // matching only the symlink path still produces EPERM on connect().
-    let socket = canonicalize_or_keep(&socket);
-    let escaped = sbpl_escape(socket.to_string_lossy().as_ref());
-    profile.push_str("; Codex app-server daemon control socket\n");
-    profile.push_str("(allow system-socket (socket-domain AF_UNIX))\n");
-    profile.push_str(&format!(
-        "(allow network-outbound (remote unix-socket (path-literal \"{escaped}\")))\n\n"
-    ));
+/// Codex 0.16x hands its turns to a persistent app-server daemon over a Unix
+/// socket. The daemon runs commands in its own context, so a jailed client
+/// that reaches one started outside runs its commands outside the jail. The
+/// path is the same whoever started the daemon and Seatbelt matches only the
+/// path, so no daemon is reachable: `codex --no-daemon` needs none. The other
+/// network modes allow no such socket; `--network` allows every one, to any
+/// program, so it needs this deny after it whatever the command is.
+fn push_codex_daemon_deny_section(profile: &mut String) {
     let uid = unsafe { nix::libc::getuid() };
-    profile.push_str(&format!(
-        "(allow network-outbound (remote unix-socket \
-         (path-regex #\"^/private/tmp/codex-daemon-{uid}/[0-9a-f]+$\")))\n\n"
-    ));
-    profile.push_str(&format!(
-        "(allow network-bind (local unix-socket \
-         (path-regex #\"^/private/tmp/codex-daemon-{uid}/[0-9a-f]+$\")))\n\n"
-    ));
+    profile.push_str("; Codex app-server daemon: may live outside the jail\n");
+    // The control socket is a symlink into the per-user runtime directory.
+    // Seatbelt checks the resolved endpoint, so both locations are named.
+    for dir in [
+        super::home_dir().join(".codex/app-server-control"),
+        PathBuf::from(format!("/private/tmp/codex-daemon-{uid}")),
+    ] {
+        profile.push_str(&format!(
+            "(deny network-outbound (remote unix-socket (subpath \"{}\")))\n",
+            sbpl_path(&dir)
+        ));
+    }
+    profile.push('\n');
 }
 
 /// `--ssh` and selected-key SSH. OpenSSH looks up the current user before
@@ -2985,8 +2970,8 @@ mod tests {
     }
 
     #[test]
-    fn codex_agent_state_allows_only_its_control_unix_socket() {
-        let fixture = agent_state_fixture_home("codex-daemon-socket");
+    fn codex_agent_state_adds_system_services_but_no_socket() {
+        let fixture = agent_state_fixture_home("codex-services");
         let project = PathBuf::from("/tmp/test-project");
         let config = Config {
             command: vec!["codex".into()],
@@ -2994,30 +2979,9 @@ mod tests {
             agent_state: Some(true),
             ..Config::default()
         };
-        let socket = fixture
-            .home
-            .join(".codex/app-server-control/app-server-control.sock");
-        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-        // Keep the resolved target short enough for Darwin's SUN_LEN limit;
-        // the real daemon likewise uses a short hash under /private/tmp.
-        let daemon_socket = std::env::temp_dir()
-            .join(format!("aj-codex-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&daemon_socket);
-        let _listener =
-            std::os::unix::net::UnixListener::bind(&daemon_socket).unwrap();
-        std::os::unix::fs::symlink(&daemon_socket, &socket).unwrap();
-
         let profile = generate_sbpl_profile(&config, &project);
-        let escaped = sbpl_escape(
-            canonicalize_or_keep(&socket).to_string_lossy().as_ref(),
-        );
-        assert!(profile.contains(&format!(
-            "(allow network-outbound (remote unix-socket \
-             (path-literal \"{escaped}\")))"
-        )));
-        assert!(
-            profile.contains("(allow system-socket (socket-domain AF_UNIX))")
-        );
+        assert!(!profile.contains("(allow system-socket"));
+        assert!(!profile.contains("(allow network-"));
         for service in [
             "com.apple.cfprefsd.agent",
             "com.apple.SecurityServer",
@@ -3050,12 +3014,6 @@ mod tests {
                 )));
             }
         }
-        assert!(profile.contains(&format!(
-            "(path-regex #\"^/private/tmp/codex-daemon-{uid}/[0-9a-f]+$\")"
-        )));
-        assert!(profile.contains("(allow network-bind (local unix-socket"));
-        assert!(!profile.contains("(allow network-outbound)\n"));
-        assert!(!profile.contains("(allow network-bind)\n"));
 
         let no_agent_state = Config {
             agent_state: Some(false),
@@ -3078,7 +3036,6 @@ mod tests {
             );
         }
         assert!(!no_agent_state_profile.contains("com.apple.SecurityServer"));
-        assert!(!no_agent_state_profile.contains(&escaped));
         let preference_rule = format!(
             "(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.cfprefs.{uid}v1\"))"
         );
@@ -3118,7 +3075,58 @@ mod tests {
         assert!(!other_profile.contains("ipc-posix-shm-write-data"));
 
         let _ = std::fs::remove_dir_all(&fixture.home);
-        let _ = std::fs::remove_file(&daemon_socket);
+    }
+
+    #[test]
+    fn codex_daemon_outside_the_jail_is_unreachable() {
+        let _env = ENV_LOCK.lock().unwrap();
+        // Short, for Darwin's 104-byte limit on a socket path.
+        let home =
+            PathBuf::from(format!("/private/tmp/aj-cx-{}", std::process::id()));
+        let _home = EnvVarGuard::set("HOME", home.as_os_str());
+        let project = Path::new("/tmp/test-project");
+        let control = home.join(".codex/app-server-control");
+        let uid = unsafe { nix::libc::getuid() };
+
+        // Any program can speak to the socket, and --network allows them all.
+        let open = Config {
+            command: vec!["bash".into()],
+            no_mise: Some(true),
+            network: Some(true),
+            ..Config::default()
+        };
+        let codex = Config {
+            command: vec!["codex".into()],
+            ..open.clone()
+        };
+        for config in [&open, &codex] {
+            let profile = generate_sbpl_profile(config, project);
+            // SBPL is last-match-wins.
+            let (_, after) =
+                profile.split_once("(allow network-outbound)\n").unwrap();
+            for dir in [
+                control.to_string_lossy().into_owned(),
+                format!("/private/tmp/codex-daemon-{uid}"),
+            ] {
+                assert!(after.contains(&format!(
+                    "(deny network-outbound \
+                     (remote unix-socket (subpath \"{dir}\")))"
+                )));
+            }
+        }
+
+        if !can_run_live_connect_check() {
+            return;
+        }
+        std::fs::create_dir_all(&control).unwrap();
+        let [daemon, other] = [control.join("d.sock"), home.join("other.sock")];
+        let _listeners = [&daemon, &other]
+            .map(|path| std::os::unix::net::UnixListener::bind(path).unwrap());
+        let profile = generate_sbpl_profile(&open, project);
+        let reached = [&daemon, &other]
+            .map(|path| connects_under_profile(&profile, path));
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(reached, [false, true], "[daemon, unrelated socket]");
     }
 
     #[test]
