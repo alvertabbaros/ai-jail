@@ -32,7 +32,10 @@
           inherit system;
           overlays = [ (import rust-overlay) ];
         };
-        inherit (pkgs) mkShell;
+        inherit (pkgs) lib mkShell;
+        # nixpkgs has bubblewrap for Linux only: naming it on darwin, where
+        # ai-jail runs sandbox-exec instead, fails the whole evaluation.
+        inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
 
         rust = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
@@ -98,7 +101,7 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
 
-          nativeBuildInputs = [
+          nativeBuildInputs = lib.optionals isLinux [
             pkgs.makeWrapper
             pkgs.bubblewrap
           ];
@@ -113,7 +116,21 @@
             pkgs.writableTmpDirAsHomeHook
           ];
 
-          BWRAP_BIN = "${pkgs.bubblewrap}/bin/bwrap";
+          # The first three need a Seatbelt sandbox, which cannot nest in the
+          # one the Nix builder runs in; the last gives a shell 500 ms to
+          # answer and fails on a busy builder. CI runs all four on macOS.
+          checkFlags =
+            if isDarwin then
+              map (test: "--skip=${test}") [
+                "sandbox::seatbelt::tests"
+                "macos_hard_browser_uses_and_cleans_session_storage"
+                "noninteractive_first_run_renders_complete_effective_access"
+                "child_sees_initial_size_minus_one"
+              ]
+            else
+              null;
+
+          BWRAP_BIN = if isLinux then "${pkgs.bubblewrap}/bin/bwrap" else null;
 
           # Belt-and-suspenders: strip any /nix/store path that might still
           # get baked into the binary (panic!()/file!() locations, debug
@@ -121,7 +138,7 @@
           # falsely latch onto, even for the now-much-smaller build toolchain.
           RUSTFLAGS = "--remap-path-prefix=${builtins.storeDir}=/build";
 
-          postFixup = ''
+          postFixup = lib.optionalString isLinux ''
             wrapProgram "$out/bin/ai-jail" \
               --set BWRAP_BIN "${pkgs.bubblewrap}/bin/bwrap"
           '';
@@ -137,11 +154,11 @@
           buildInputs = [
             rust
             formatter
-            pkgs.bubblewrap
             pkgs.curl
-          ];
+          ]
+          ++ lib.optional isLinux pkgs.bubblewrap;
 
-          shellHook = ''
+          shellHook = lib.optionalString isLinux ''
             export BWRAP_BIN="${pkgs.bubblewrap}/bin/bwrap"
           '';
         };

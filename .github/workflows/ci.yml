@@ -157,6 +157,10 @@ jobs:
       # compiles the crate and runs the test suite in its checkPhase.
       - name: nix build
         run: nix build .#default --print-build-logs
+      # Neither step above looks at another system, so a Linux-only package
+      # named without a condition would break macOS users unseen.
+      - name: Evaluate the macOS package
+        run: nix eval --raw .#packages.aarch64-darwin.default.drvPath
       # #116 removed the Rust toolchain from the runtime closure by building
       # with a minimal rustc/cargo and remapping store paths out of the
       # binary. Both halves are easy to undo by accident — switching the
