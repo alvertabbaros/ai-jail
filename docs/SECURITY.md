@@ -248,8 +248,14 @@ On macOS outside lockdown, Codex can reach named system services needed for
 startup even with `--no-agent-state`. These include managed preferences
 (including the two named CFPreferences shared-memory regions), TLS trust,
 system configuration, notifications, and directory lookup. The Codex-specific
-Keychain lookup and host control socket still require agent state. The
-separate `--macos-host-ipc` flag grants broad host IPC.
+Keychain lookup still requires agent state. The separate `--macos-host-ipc`
+flag grants broad host IPC.
+
+On macOS no jail can connect to the Codex app-server daemon, even with
+`--network`: a daemon started outside the jail would run the jailed session's
+commands outside it, and Seatbelt cannot tell who started one. Run
+`ai-jail codex --no-daemon`; without the flag Codex waits for a daemon and
+fails with "app server did not become ready".
 
 ## Platform notes and residual risks
 
