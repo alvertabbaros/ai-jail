@@ -820,6 +820,8 @@ fn push_static_sections(
     profile.push_str("; Process operations\n");
     profile.push_str("(allow process-exec)\n");
     profile.push_str("(allow process-fork)\n");
+    // `(deny default)` does not cover process-info, so it needs its own deny.
+    profile.push_str("(deny process-info*)\n");
     profile.push_str("(allow process-info* (target same-sandbox))\n");
     // Signalling stays inside the sandbox. A fork-pool test runner (vitest,
     // jest, pytest-xdist) kills its own workers to shut down, and with no
@@ -828,7 +830,14 @@ fn push_static_sections(
     // process, so this is not the broad `(allow signal)` the host-IPC opt-in
     // below grants — same split already applied to `process-info*` above.
     profile.push_str("(allow signal (target same-sandbox))\n");
-    profile.push_str("(allow sysctl-read)\n\n");
+    profile.push_str("(allow sysctl-read)\n");
+    // kern.procargs2 returns the arguments AND the environment of any process
+    // of the same user, so tokens held by host programs would be readable
+    // from every jail. Either this or an open process-info is enough to read
+    // it: both stay closed. The prefix covers the pid that ends the name.
+    profile.push_str(
+        "(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))\n\n",
+    );
 
     profile.push_str("; IPC and Mach\n");
     // Minimal literal bootstrap services required to exec an ordinary
@@ -2588,6 +2597,54 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn host_process_arguments_and_environment_are_denied() {
+        let profile = generate_sbpl_profile(
+            &Config::default(),
+            Path::new("/tmp/test-project"),
+        );
+        // SBPL is last-match-wins, so the order is part of the rule.
+        assert!(profile.contains(
+            "(deny process-info*)\n\
+             (allow process-info* (target same-sandbox))\n"
+        ));
+        assert!(profile.contains(
+            "(allow sysctl-read)\n\
+             (deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))\n"
+        ));
+
+        if already_sandboxed() {
+            return;
+        }
+        // sysctl({CTL_KERN, KERN_PROCARGS2, pid}) on this test process, which
+        // runs outside the jail. Its buffer names the executable.
+        let script = "my $n = pack(\"Q\", 65536); my $b = \"\\0\" x 65536; \
+             my $r = syscall(202, pack(\"iii\", 1, 49, $ARGV[0]), 3, \
+             $b, $n, 0, 0); print $r == 0 ? $b : \"refused\";";
+        let read = |command: &mut Command| {
+            let output = command
+                .args(["/usr/bin/perl", "-e", script])
+                .arg(std::process::id().to_string())
+                .current_dir("/")
+                .output()
+                .expect("perl must run");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        let executable = std::env::current_exe().unwrap();
+        let name = executable.file_name().unwrap().to_str().unwrap();
+        assert!(
+            read(&mut Command::new("/usr/bin/env")).contains(name),
+            "the reader must work outside the jail"
+        );
+        assert_eq!(
+            read(
+                Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &profile, "--"])
+            ),
+            "refused"
+        );
     }
 
     #[test]
